@@ -39,7 +39,13 @@ from huf.ai.usage_extraction import extract_round_usage, normalise_usage_payload
 from huf.ai.model_metadata import resolve_model_context_window
 from huf.permissions import has_capability
 from huf.ai.tool_serializer import serialize_tools
-from huf.ai.run_budget import RunBudget, RunBudgetExceeded, get_current_budget, set_current_budget
+from huf.ai.run_budget import (
+    RunBudget,
+    RunBudgetExceeded,
+    get_current_budget,
+    reset_current_budget,
+    set_current_budget,
+)
 
 class _LazyLogger:
 	"""Defer frappe.logger() until first use so test discovery can import this module."""
@@ -1006,15 +1012,20 @@ def _run_async_safely(coro):
     if current_loop and current_loop.is_running():
         site = frappe.local.site
         user = getattr(frappe.session, "user", None)
+        budget = get_current_budget()
+        run_id = frappe.flags.get("huf_current_agent_run_id")
 
         def _thread_worker():
             frappe.init(site)
-            frappe.connect()
-            if user:
-                frappe.set_user(user)
+            budget_token = set_current_budget(budget)
             try:
+                frappe.connect()
+                if user:
+                    frappe.set_user(user)
+                frappe.flags.huf_current_agent_run_id = run_id
                 return asyncio.run(coro)
             finally:
+                reset_current_budget(budget_token)
                 frappe.destroy()
 
         with concurrent.futures.ThreadPoolExecutor(max_workers=1) as executor:
@@ -1604,10 +1615,7 @@ def run_agent_sync(
 
     # Compute and persist budget fields (ST-09.2)
     budget = RunBudget.from_agent(agent_doc, parent_run_id=parent_run_id)
-    run_doc_data["budget_deadline_at"] = budget.deadline_at
-    run_doc_data["budget_depth"] = budget.current_depth
-    run_doc_data["budget_ancestry"] = frappe.as_json(budget.ancestry)
-    run_doc_data["budget_spend_usd"] = budget.spend_so_far_usd
+    run_doc_data.update(budget.as_run_fields())
 
     # Add flow linkage fields if provided
     if flow_run_id:
@@ -1982,13 +1990,13 @@ def _execute_agent_run(
     desktop_sessions.assert_hosted_pin(conversation, desktop_ctx)
     run_doc = frappe.get_doc("Agent Run", run_id)
 
-    # Reconstruct and cache the budget (ST-09.2)
     budget = RunBudget.from_run_doc(run_doc)
-    set_current_budget(budget)
-    # Mark the run for its duration (ST-09.5 point a)
-    frappe.flags.huf_current_agent_run_id = run_doc.name
+    previous_run_id = frappe.flags.get("huf_current_agent_run_id")
+    budget_token = set_current_budget(budget)
 
     try:
+        # Mark the run for its duration (ST-09.5 point a)
+        frappe.flags.huf_current_agent_run_id = run_doc.name
         if run_doc.status in ("Queued", "Failed"):
             # Queued pickup: transition atomically. A Stop that failed the run after the drainer's
             # pre-check (status now Failed, or the guarded UPDATE matches no row) must win.
@@ -2851,8 +2859,8 @@ def _execute_agent_run(
             "session_id": conv_manager.session_id
         }
     finally:
-        # Clear the run context flag (ST-09.5 point a)
-        frappe.flags.huf_current_agent_run_id = None
+        reset_current_budget(budget_token)
+        frappe.flags.huf_current_agent_run_id = previous_run_id
 
 
 # Conversation-scoped execution lock for queued runs. Serializes workers of
@@ -3694,11 +3702,13 @@ async def _run_agent_stream_impl(
             }
             return
 
+        budget = RunBudget.from_agent(agent_doc)
         run_doc_data = {
             "doctype": "Agent Run",
             "agent": agent_name,
             "status": "Started",
             "execution_mode": "stream",
+            **budget.as_run_fields(),
             "conversation": conversation.name,
             "prompt": prompt,
             "prompt_template": resolved_prompt_template,
@@ -3951,6 +3961,7 @@ async def _run_agent_stream_impl(
         # Stream from provider
         full_response = ""
         cancelled_by_user = False
+        poll = None
         try:
             stream = RunProvider.run_stream(agent, enhanced_prompt, resolved_provider, resolved_model_name, context)
 
@@ -3958,7 +3969,7 @@ async def _run_agent_stream_impl(
 
             # Polls the cancel marker before the first provider call, between chunks and (in 2s slices)
             # while the provider is silent; a stalled/thinking call is interrupted.
-            poll = iter_with_cancel_poll(stream, run_doc.name)
+            poll = iter_with_cancel_poll(stream, run_doc.name, budget=budget)
             async for chunk in poll:
                 if chunk is CANCELLED:
                     cancelled_by_user = True
@@ -3977,24 +3988,6 @@ async def _run_agent_stream_impl(
                         "conversation_id": conversation.name
                     }
                     return
-                # Check deadline per chunk (ST-09.3)
-                try:
-                    budget = get_current_budget()
-                    budget.check_deadline()
-                except RunBudgetExceeded:
-                    try:
-                        await poll.aclose()
-                    except Exception:
-                        pass
-                    yield {
-                        "type": "error",
-                        "error": "Run budget deadline exceeded",
-                        "success": False,
-                        "agent_run_id": run_doc.name,
-                        "conversation_id": conversation.name
-                    }
-                    return
-
                 chunk_type = chunk.get("type")
 
                 if chunk_type == "delta":
@@ -4577,6 +4570,12 @@ async def _run_agent_stream_impl(
                 "agent_run_id": run_doc.name,
                 "conversation_id": conversation.name
             }
+        finally:
+            if poll is not None:
+                try:
+                    await poll.aclose()
+                except Exception:
+                    pass
 
     except Exception as e:
         frappe.log_error(f"Agent Stream Setup Error: {frappe.get_traceback()}", "Huf Streaming")

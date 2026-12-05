@@ -233,26 +233,38 @@ def _is_transient_litellm_error(exc: Exception) -> bool:
     return False
 
 
-async def _litellm_completion_with_retry(**completion_kwargs):
+async def _litellm_completion_with_retry(*, _huf_budget=None, **completion_kwargs):
     """Call litellm.completion with transient-error retries and backoff."""
     max_retries = completion_kwargs.pop("_huf_max_retries", 2)
     base_delay = completion_kwargs.pop("_huf_base_delay", 0.5)
+    provider_timeout = completion_kwargs.get("timeout", _DEFAULT_LITELLM_TIMEOUT)
 
     last_exc = None
     for attempt in range(max_retries + 1):
+        if _huf_budget is not None:
+            _huf_budget.check_deadline()
+            completion_kwargs["timeout"] = min(provider_timeout, max(0, _huf_budget.remaining_seconds()))
         try:
-            return await asyncio.to_thread(litellm.completion, **completion_kwargs)
+            response = await asyncio.to_thread(litellm.completion, **completion_kwargs)
         except Exception as exc:
+            if _huf_budget is not None:
+                _huf_budget.check_deadline()
             # Broad catch so _is_transient_litellm_error can classify and retry only known transient failures.
             last_exc = exc
             if attempt < max_retries and _is_transient_litellm_error(exc):
                 delay = base_delay * (2 ** attempt)
+                if _huf_budget is not None:
+                    delay = min(delay, max(0, _huf_budget.remaining_seconds()))
                 logger.warning(
                     f"LiteLLM transient error (attempt {attempt + 1}/{max_retries + 1}): {exc}. Retrying in {delay}s"
                 )
                 await asyncio.sleep(delay)
                 continue
             raise
+        else:
+            if _huf_budget is not None:
+                _huf_budget.check_deadline()
+            return response
     raise last_exc
 
 
@@ -317,8 +329,12 @@ async def _retry_after_rate_limit_or_5xx(completion_kwargs: dict, first_exc: Exc
     most recent exception is re-raised.
     """
     last_exc = first_exc
+    budget = completion_kwargs.get("_huf_budget")
     for attempt in range(1, _RATE_LIMIT_MAX_ATTEMPTS):
         delay = _compute_rate_limit_backoff_delay(attempt - 1, last_exc)
+        if budget is not None:
+            budget.check_deadline()
+            delay = min(delay, max(0, budget.remaining_seconds()))
         logger.warning(
             f"LiteLLM rate-limit/5xx error (attempt {attempt + 1}/{_RATE_LIMIT_MAX_ATTEMPTS}): "
             f"{last_exc}. Retrying in {delay}s"
@@ -1508,14 +1524,10 @@ async def run(agent, enhanced_prompt, provider, model, context=None):
         tool_loop_repeats = 0
         MAX_TOOL_LOOP_REPEATS = 1
 
+        budget = get_current_budget()
         for round_num in range(MAX_ROUNDS):
-            # Check deadline at the top of each round (ST-09.3)
-            try:
-                budget = get_current_budget()
-                budget.check_deadline()
-                logger.info(f"Round {round_num}, deadline at {budget.deadline_at}")
-            except RunBudgetExceeded:
-                raise
+            budget.check_deadline()
+            logger.info(f"Round {round_num}, deadline at {budget.deadline_at}")
 
             # Round gate for the dynamic (latest-user-message) cache marker:
             # attach it only once a second provider round is actually
@@ -1568,6 +1580,7 @@ async def run(agent, enhanced_prompt, provider, model, context=None):
             completion_kwargs = {
                 "model": normalized_model,
                 "timeout": _provider_timeout(provider_doc),
+                "_huf_budget": budget,
             }
 
             # Only add temperature if explicitly configured and not already known
@@ -1827,6 +1840,9 @@ async def run(agent, enhanced_prompt, provider, model, context=None):
                 # up to _RATE_LIMIT_MAX_ATTEMPTS total attempts, before giving up.
                 response = await _retry_after_rate_limit_or_5xx(completion_kwargs, e)
 
+            except RunBudgetExceeded:
+                raise
+
             except ContextWindowExceededError as e:
                 frappe.log_error(message=f"LiteLLM ContextWindowExceededError for model '{normalized_model}': {str(e)}", title="LiteLLM Provider")
                 raise e
@@ -2031,7 +2047,7 @@ async def run(agent, enhanced_prompt, provider, model, context=None):
             cost=total_cost,
         )
 
-    except ProviderUnavailableError:
+    except (ProviderUnavailableError, RunBudgetExceeded):
         raise
     except (frappe.DoesNotExistError, frappe.PermissionError, frappe.ValidationError) as e:
         frappe.logger("huf").warning(f"Expected failure: {e!s}")
@@ -2403,7 +2419,9 @@ async def run_stream(agent, enhanced_prompt, provider, model, context=None):
         if temperature is not None and top_p is not None:
             top_p = None  # temperature wins
 
+        budget = get_current_budget()
         completion_kwargs = {
+            "_huf_budget": budget,
             "model": normalized_model,
             "messages": messages,
             "stream": True,  # Enable streaming
@@ -2552,13 +2570,8 @@ async def run_stream(agent, enhanced_prompt, provider, model, context=None):
         stream_total_cost = 0.0
 
         for round_num in range(MAX_ROUNDS):
-            # Check deadline at the top of each round (ST-09.3)
-            try:
-                budget = get_current_budget()
-                budget.check_deadline()
-                logger.info(f"Round {round_num}, deadline at {budget.deadline_at}")
-            except RunBudgetExceeded:
-                raise
+            budget.check_deadline()
+            logger.info(f"Round {round_num}, deadline at {budget.deadline_at}")
 
             # Round gate for the dynamic (latest-user-message) cache marker:
             # attach it only once a second provider round is actually
@@ -2663,6 +2676,7 @@ async def run_stream(agent, enhanced_prompt, provider, model, context=None):
                 is_stop = False
                 
                 for chunk in stream:
+                    budget.check_deadline()
                     # Capture usage if present (often in last chunk)
                     chunk_usage = getattr(chunk, "usage", None)
                     if not chunk_usage and isinstance(chunk, dict):
@@ -2987,6 +3001,8 @@ async def run_stream(agent, enhanced_prompt, provider, model, context=None):
                 if is_stop:
                     break
 
+            except RunBudgetExceeded:
+                raise
             except InternalServerError as e:
                 raw_msg = f"LiteLLM error for model '{normalized_model}': {str(e)}"
                 yield {"type": "error", "error": _sanitize_provider_error_message(raw_msg, normalized_model), "public": True}
@@ -3056,6 +3072,8 @@ async def run_stream(agent, enhanced_prompt, provider, model, context=None):
         }
 
 
+    except RunBudgetExceeded:
+        yield {"type": "error", "error": "Run budget deadline exceeded", "public": True}
     except (frappe.DoesNotExistError, frappe.PermissionError, frappe.ValidationError) as e:
         frappe.logger("huf").warning(f"Expected failure: {e!s}")
     except Exception as e:  # boundary exception handler: unexpected system error boundary

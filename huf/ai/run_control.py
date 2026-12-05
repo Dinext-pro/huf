@@ -277,13 +277,15 @@ class keep_run_alive:
 		return False
 
 
-async def iter_with_cancel_poll(stream, run_id, slice_s: float = CANCEL_POLL_SLICE_S, cancelled=None):
+async def iter_with_cancel_poll(stream, run_id, slice_s: float = CANCEL_POLL_SLICE_S, cancelled=None, *, budget=None):
 	"""Iterate ``stream``, polling the cancel marker every ``slice_s`` seconds while a chunk is pending.
 
 	Yields each chunk, or the ``CANCELLED`` sentinel (and stops) once the run is cancelled, so a provider
 	call that is silent (thinking, stalled) is interrupted without waiting for its next chunk. The pending
-	``__anext__`` is kept in a task across slices (never cancelled by a timeout) and cancelled on exit.
+	``__anext__`` task stays active between slices. A cancellation or an expired budget closes it.
 	"""
+	from huf.ai.run_budget import reset_current_budget, set_current_budget
+
 	check = cancelled or is_run_cancelled
 	it = stream.__aiter__()
 	pending = None
@@ -297,13 +299,27 @@ async def iter_with_cancel_poll(stream, run_id, slice_s: float = CANCEL_POLL_SLI
 				if check(run_id):
 					yield CANCELLED
 					return
-				pending = asyncio.ensure_future(it.__anext__())
-			done, _pending = await asyncio.wait({pending}, timeout=slice_s)
+				if budget is None:
+					pending = asyncio.ensure_future(it.__anext__())
+				else:
+					budget.check_deadline()
+					# Transfer the budget to the task without carrying a token across a yield.
+					token = set_current_budget(budget)
+					try:
+						pending = asyncio.ensure_future(it.__anext__())
+					finally:
+						reset_current_budget(token)
+			wait_seconds = slice_s if budget is None else max(0, min(slice_s, budget.remaining_seconds()))
+			done, _pending = await asyncio.wait({pending}, timeout=wait_seconds)
 			if not done:
 				if check(run_id):
 					yield CANCELLED
 					return
+				if budget is not None:
+					budget.check_deadline()
 				continue
+			if budget is not None:
+				budget.check_deadline()
 			task, pending = pending, None
 			try:
 				chunk = task.result()

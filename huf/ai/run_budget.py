@@ -1,9 +1,13 @@
 """Run budget primitives for deadline, depth, and spend cap enforcement."""
 
+from contextvars import ContextVar, Token
 from datetime import datetime, timedelta
 import frappe
 from frappe.utils import get_datetime, cint, flt
 from huf.ai.cost_calculator import get_model_pricing, _calculate_from_custom_pricing
+
+
+_CURRENT_BUDGET = ContextVar("huf_current_budget", default=None)
 
 
 class RunBudgetExceeded(frappe.ValidationError):
@@ -24,9 +28,12 @@ class RunBudget:
         self.spend_cap_usd = spend_cap_usd  # cumulative cap for the chain
         self.spend_so_far_usd = 0.0  # updated as runs complete
 
+    def remaining_seconds(self) -> float:
+        return (self.deadline_at - datetime.now()).total_seconds()
+
     def is_deadline_exceeded(self) -> bool:
         """Check if wall-clock deadline has passed."""
-        return datetime.now() > self.deadline_at
+        return self.remaining_seconds() <= 0
 
     def check_deadline(self):
         """Raise if deadline exceeded."""
@@ -91,6 +98,15 @@ class RunBudget:
             spend_cap_usd=spend_cap
         )
 
+    def as_run_fields(self) -> dict:
+        """Serialize the budget fields persisted on Agent Run."""
+        return {
+            "budget_deadline_at": self.deadline_at,
+            "budget_depth": self.current_depth,
+            "budget_ancestry": frappe.as_json(self.ancestry),
+            "budget_spend_usd": self.spend_so_far_usd,
+        }
+
     @staticmethod
     def from_run_doc(run_doc) -> "RunBudget":
         """Rebuild a RunBudget from persisted fields on an Agent Run document.
@@ -133,14 +149,7 @@ def get_current_budget() -> RunBudget:
     Callers that cross a process boundary must rebuild the budget from the
     persisted fields on the Agent Run document using RunBudget.from_run_doc().
     """
-    # Import here to avoid circular import at module load time
-    import contextvars
-
-    # Define the context var at module level
-    if not hasattr(get_current_budget, '_context_var'):
-        get_current_budget._context_var = contextvars.ContextVar('huf_current_budget', default=None)
-
-    budget = get_current_budget._context_var.get()
+    budget = _CURRENT_BUDGET.get()
     if budget is None:
         # Return a default budget (depth 0, unlimited deadline/spend)
         budget = RunBudget(
@@ -153,17 +162,14 @@ def get_current_budget() -> RunBudget:
     return budget
 
 
-def set_current_budget(budget: RunBudget):
-    """Set the current run's budget in the context var.
+def set_current_budget(budget: RunBudget) -> Token:
+    """Set the budget for this execution and return its previous-state token."""
+    return _CURRENT_BUDGET.set(budget)
 
-    This is for in-process caching only within a single call stack.
-    """
-    import contextvars
 
-    if not hasattr(get_current_budget, '_context_var'):
-        get_current_budget._context_var = contextvars.ContextVar('huf_current_budget', default=None)
-
-    get_current_budget._context_var.set(budget)
+def reset_current_budget(token: Token) -> None:
+    """Restore the caller's budget when this run finishes."""
+    _CURRENT_BUDGET.reset(token)
 
 
 def estimate_run_cost(agent_doc, model: str = None, provider: str = None) -> float:

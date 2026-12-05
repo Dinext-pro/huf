@@ -26,9 +26,11 @@ Run with:
 
 import asyncio
 import unittest
+from datetime import datetime, timedelta
 from unittest.mock import MagicMock, patch
 
-from huf.ai import agent_integration
+from huf.ai import agent_integration, run_control
+from huf.ai.run_budget import RunBudget, RunBudgetExceeded, get_current_budget
 
 
 class _FakeProviderStream:
@@ -52,6 +54,11 @@ class _FakeProviderStream:
 		self._i = 0
 		self._acc = ""
 		self._gate = gate
+		self.closed = False
+
+	async def aclose(self):
+		await asyncio.sleep(0)
+		self.closed = True
 
 	def __aiter__(self):
 		return self
@@ -77,6 +84,7 @@ class TestStreamSalvageOnDisconnect(unittest.TestCase):
 		self.agent_doc.get = lambda key, default=None: {"prompt_mode": "Local"}.get(key, default)
 		self.agent_doc.context_strategy = "FIFO"
 		self.agent_doc.history_limit = 20
+		self.agent_doc.max_turns = 10
 		self.agent_doc.max_knowledge_tokens = 4000
 		self.agent_doc.enable_conversation_data = 0
 
@@ -164,6 +172,7 @@ class TestStreamSalvageOnDisconnect(unittest.TestCase):
 			if args and args[0] == "Agent":
 				return self.agent_doc
 			if args and isinstance(args[0], dict) and args[0].get("doctype") == "Agent Run":
+				self.run_doc_data = args[0]
 				return self.run_doc
 			return _real_get_doc(*args, **kwargs)
 
@@ -267,6 +276,7 @@ class TestStreamSalvageOnDisconnect(unittest.TestCase):
 					for _ in range(take):
 						loop.run_until_complete(gen.__anext__())
 				loop.run_until_complete(gen.aclose())
+				self.assertTrue(fake_stream.closed, "closing the run must await provider cleanup")
 			finally:
 				loop.close()
 
@@ -323,6 +333,79 @@ class TestStreamSalvageOnDisconnect(unittest.TestCase):
 		name, values = self.set_value_calls[-1]
 		self.assertEqual(values.get("status"), "Failed")
 		self.assertEqual(values.get("error_message"), "Cancelled by user")
+
+	def test_budget_expiry_after_delta_persists_failed_run(self):
+		deadline_message = "Run budget deadline exceeded"
+		start = datetime(2026, 1, 1)
+		deadline = start + timedelta(seconds=10)
+		budget = RunBudget(deadline, 10, 0, [], 0)
+		finalized = []
+
+		async def provider_stream():
+			self.assertIs(get_current_budget(), budget)
+			yield {"type": "delta", "content": "a", "full_response": "a"}
+			clock.now.return_value = deadline + timedelta(seconds=1)
+			yield {"type": "delta", "content": "b", "full_response": "ab"}
+
+		def record_finalization(name, status, **fields):
+			self._agent_run_status = status
+			finalized.append((name, status, fields))
+			return True
+
+		async def drive():
+			gen = agent_integration.run_agent_stream(
+				agent_name="test-agent",
+				prompt="hello",
+				channel_id="test",
+				external_id="test@example.com",
+				create_new=True,
+			)
+			return [chunk async for chunk in gen]
+
+		with (
+			patch("huf.ai.run_budget.datetime", wraps=datetime) as clock,
+			patch.object(agent_integration.RunBudget, "from_agent", return_value=budget),
+			patch.object(agent_integration.RunProvider, "run_stream", side_effect=lambda *a, **k: provider_stream()),
+			patch.object(agent_integration, "_guarded_finish_started_run", side_effect=record_finalization),
+		):
+			clock.now.return_value = start
+			chunks = asyncio.run(drive())
+
+		self.assertEqual(self.run_doc_data["budget_deadline_at"], deadline)
+		self.assertEqual([chunk["type"] for chunk in chunks], ["run_started", "delta", "error"])
+		self.assertEqual(chunks[-1]["error"], deadline_message)
+		self.assertEqual(len(finalized), 1)
+		run_id, status, fields = finalized[0]
+		self.assertEqual((run_id, status), (self.run_doc.name, "Failed"))
+		self.assertEqual(fields["error_message"], deadline_message)
+
+	def test_silent_provider_poll_expires_and_closes_the_stream(self):
+		start = datetime(2026, 1, 1)
+		deadline = start + timedelta(seconds=10)
+		budget = RunBudget(deadline, 10, 0, [], 0)
+		closed = False
+
+		async def silent_stream():
+			nonlocal closed
+			try:
+				clock.now.return_value = deadline + timedelta(seconds=1)
+				await asyncio.Event().wait()
+				yield None
+			finally:
+				closed = True
+
+		async def drive():
+			async for _ in run_control.iter_with_cancel_poll(
+				silent_stream(), "test-run", slice_s=0.01, cancelled=lambda _: False, budget=budget,
+			):
+				self.fail("the silent provider should not yield a chunk")
+
+		with patch("huf.ai.run_budget.datetime", wraps=datetime) as clock:
+			clock.now.return_value = start
+			with self.assertRaises(RunBudgetExceeded):
+				asyncio.run(drive())
+
+		self.assertTrue(closed)
 
 	def test_no_salvage_write_when_run_already_terminal(self):
 		"""If the run's status is no longer 'Started' (already resolved by

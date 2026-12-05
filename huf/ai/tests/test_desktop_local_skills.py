@@ -72,6 +72,7 @@ class LocalSkillsBase(unittest.TestCase):
 		h.delete_docs(cls._docs + [("User", cls.user), ("User", cls.other)])
 
 	def setUp(self):
+		h.extend_test_lease_lifetime(self)
 		frappe.set_user(self.user)
 		self.exec_id = f"exec-ls-{frappe.generate_hash(length=10)}"
 
@@ -220,12 +221,14 @@ class TestCatalogEndpoint(LocalSkillsBase):
 		self.assertEqual(clean["browser"], {"enabled": True})
 		self.assertNotIn("surprise", clean)
 
-	def test_only_the_lease_owner_can_publish_and_a_missing_lease_asks_to_reregister(self):
+	def test_only_the_lease_owner_can_publish_and_an_expired_lease_asks_to_reregister(self):
 		frappe.set_user(self.other)
 		with self.assertRaises(frappe.PermissionError):
 			h.register_desktop_catalog(executor_id=self.exec_id, catalog=catalog(skill("alpha")))
 		frappe.set_user(self.user)
-		out = h.register_desktop_catalog(executor_id="exec-ls-noexist1", catalog=catalog())
+		lease_key = dx._k(dx._lease_key(self.exec_id))
+		self.assertTrue(dx._raw_client().expire(lease_key, 0))
+		out = h.register_desktop_catalog(executor_id=self.exec_id, catalog=catalog())
 		self.assertEqual(out, {"ok": False, "reregister": True})
 
 	def test_guest_cannot_publish(self):

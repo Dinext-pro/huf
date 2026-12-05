@@ -6,14 +6,15 @@
 The backend builds on the LlamaIndex Weaviate adapter plus a weaviate-client
 connection. Unit tests mock both (no live Weaviate server required); the
 config validation, metadata/filter scoping, and stats logic is exercised for
-real. When frappe/llama_index are not importable (e.g. running standalone
-outside a bench), minimal fakes are installed into ``sys.modules`` first.
+real. Each test supplies the LlamaIndex types it needs. Standalone runs
+can use a minimal Frappe fake through ``sys.modules`` first.
 """
 
 import importlib
 import sys
 import types
 import unittest
+from dataclasses import dataclass
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -58,52 +59,30 @@ except ImportError:  # standalone run outside a bench: install a minimal fake
 	frappe.conf = SimpleNamespace()
 	sys.modules["frappe"] = frappe
 
-try:
-	from llama_index.core.vector_stores.types import MetadataFilters
-except ImportError:  # standalone run: install a minimal fake llama_index tree
-
-	class _ExactMatchFilter:
-		def __init__(self, key, value):
-			self.key = key
-			self.value = value
-
-	class _MetadataFilters:
-		def __init__(self, filters):
-			self.filters = filters
-
-	class _VectorStoreQuery:
-		def __init__(self, **kwargs):
-			self.__dict__.update(kwargs)
-
-	class _Document:
-		def __init__(self, **kwargs):
-			self.__dict__.update(kwargs)
-
-	class _StorageContext:
-		@classmethod
-		def from_defaults(cls, **kwargs):
-			return cls()
-
-	li = types.ModuleType("llama_index")
-	li_core = types.ModuleType("llama_index.core")
-	li_core.Document = _Document
-	li_core.StorageContext = _StorageContext
-	li_vs = types.ModuleType("llama_index.core.vector_stores")
-	li_vs.VectorStoreQuery = _VectorStoreQuery
-	li_vs_types = types.ModuleType("llama_index.core.vector_stores.types")
-	li_vs_types.ExactMatchFilter = _ExactMatchFilter
-	li_vs_types.MetadataFilters = _MetadataFilters
-	li_core.vector_stores = li_vs
-	li_vs.types = li_vs_types
-	li.core = li_core
-	sys.modules["llama_index"] = li
-	sys.modules["llama_index.core"] = li_core
-	sys.modules["llama_index.core.vector_stores"] = li_vs
-	sys.modules["llama_index.core.vector_stores.types"] = li_vs_types
-
 from huf.ai.knowledge.backends import llamaindex_base as lb
 from huf.ai.knowledge.backends import weaviate_backend as wb
 from huf.ai.knowledge.backends.weaviate_backend import WeaviateBackend
+
+
+@dataclass
+class _ExactMatchFilter:
+	key: str
+	value: object
+
+
+@dataclass
+class _MetadataFilters:
+	filters: list[_ExactMatchFilter]
+
+
+@dataclass
+class _VectorStoreQuery:
+	query_embedding: list[float]
+	similarity_top_k: int
+	mode: str
+	filters: _MetadataFilters | None = None
+	query_str: str | None = None
+	alpha: float | None = None
 
 
 class TestWeaviateBackend(unittest.TestCase):
@@ -137,6 +116,18 @@ class TestWeaviateBackend(unittest.TestCase):
 		# Outside a site context frappe.logger() tries to open site log files.
 		self.patcher_logger = patch.object(frappe, "logger", MagicMock())
 		self.patcher_logger.start()
+
+		vector_stores = types.ModuleType("llama_index.core.vector_stores")
+		vector_stores.VectorStoreQuery = _VectorStoreQuery
+		filter_types = types.ModuleType("llama_index.core.vector_stores.types")
+		filter_types.ExactMatchFilter = _ExactMatchFilter
+		filter_types.MetadataFilters = _MetadataFilters
+		llamaindex_imports = patch.dict(
+			sys.modules,
+			{vector_stores.__name__: vector_stores, filter_types.__name__: filter_types},
+		)
+		llamaindex_imports.start()
+		self.addCleanup(llamaindex_imports.stop)
 
 	def tearDown(self):
 		self.patcher_config.stop()
@@ -182,6 +173,7 @@ class TestWeaviateBackend(unittest.TestCase):
 			patch.object(wb, "WeaviateVectorStore", self.mock_store_cls, create=True),
 			patch.object(wb, "WeaviateFilter", MagicMock(), create=True),
 			patch.object(lb, "StorageContext", MagicMock(), create=True),
+			patch.object(lb, "VectorStoreQuery", _VectorStoreQuery, create=True),
 		]
 		for patcher in patchers:
 			patcher.start()
@@ -237,11 +229,15 @@ class TestWeaviateBackend(unittest.TestCase):
 		self.mock_weaviate.auth.AuthApiKey.assert_not_called()
 
 	def test_initialize_without_dependencies(self):
-		"""Initialization fails with a clear error when the adapter is missing."""
-		with patch.object(wb, "WEAVIATE_DEPS_AVAILABLE", False):
-			with self.assertRaises(frappe.ValidationError) as ctx:
+		"""Initialization reports missing LlamaIndex core or the Weaviate adapter."""
+		for core_available, weaviate_available in ((True, False), (False, True)):
+			with (
+				self.subTest(core_available=core_available, weaviate_available=weaviate_available),
+				patch.object(wb, "LLAMAINDEX_AVAILABLE", core_available),
+				patch.object(wb, "WEAVIATE_DEPS_AVAILABLE", weaviate_available),
+				self.assertRaisesRegex(frappe.ValidationError, "llama-index-vector-stores-weaviate"),
+			):
 				self.backend.initialize("test_source", {})
-		self.assertIn("llama-index-vector-stores-weaviate", str(ctx.exception))
 
 	def test_index_name_sanitizes_source_name(self):
 		"""The default collection name is Huf_<scrubbed knowledge source>."""

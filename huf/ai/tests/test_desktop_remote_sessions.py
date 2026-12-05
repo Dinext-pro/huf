@@ -122,21 +122,21 @@ class RemoteBase(unittest.TestCase):
 		return doc.name
 
 	def setUp(self):
+		h.extend_test_lease_lifetime(self)
 		frappe.set_user("Administrator")
 		self._enq = mock.patch("frappe.enqueue")
 		self._enq.start()
 		self.addCleanup(self._enq.stop)
-		self.leases = []
+		self.lease_owners = {}
 		self.made = []  # (doctype, name) in creation order
 		self.device = Device()
 		self.exec_id = f"exec-rs-{frappe.generate_hash(length=10)}"
 		self.agent = None
 
 	def tearDown(self):
-		frappe.set_user(self.owner)
-		for exec_id in self.leases:
+		for exec_id in self.lease_owners:
 			try:
-				h.unregister_desktop_executor(executor_id=exec_id)
+				self.expire_lease(exec_id)
 			except Exception:
 				pass
 		frappe.set_user("Administrator")
@@ -199,8 +199,7 @@ class RemoteBase(unittest.TestCase):
 			device_label="Test MacBook",
 			**extra,
 		)
-		if executor_id not in self.leases:
-			self.leases.append(executor_id)
+		self.lease_owners[executor_id] = user
 		return out
 
 	def track_conversation(self, name):
@@ -244,7 +243,7 @@ class RemoteBase(unittest.TestCase):
 
 	def expire_lease(self, exec_id=None):
 		exec_id = exec_id or self.exec_id
-		frappe.set_user(self.owner)
+		frappe.set_user(self.lease_owners[exec_id])
 		h.unregister_desktop_executor(executor_id=exec_id)
 
 	def play(self, call_id, script, poll_for_s=15, exec_id=None):
@@ -321,7 +320,7 @@ class TestDeviceIdentity(RemoteBase):
 			capabilities=CAPS,
 			**other.registration(self.exec_id, key="raw"),
 		)
-		self.leases.append(self.exec_id)
+		self.lease_owners[self.exec_id] = self.owner
 		self.assertEqual(a["device_id"], other.device_id)
 		self.assertEqual(dx._decode_public_key(_b64(other.spki)), other.raw)
 
@@ -384,7 +383,7 @@ class TestDeviceIdentity(RemoteBase):
 				**seconds,
 			)["ok"]
 		)
-		self.leases.append(self.exec_id)
+		self.lease_owners[self.exec_id] = self.owner
 		millis = self.device.registration(self.exec_id)  # milliseconds
 		self.assertGreater(millis["proof_ts"], 10**11)
 		self.assertTrue(
@@ -425,7 +424,7 @@ class TestDeviceIdentity(RemoteBase):
 		h.register_desktop_executor(
 			executor_id=self.exec_id, protocol_version=1, workspace=h.workspace(), capabilities=CAPS, **reg
 		)
-		self.leases.append(self.exec_id)
+		self.lease_owners[self.exec_id] = self.owner
 		h.unregister_desktop_executor(executor_id=self.exec_id)
 		with self.assertRaises(frappe.PermissionError):
 			dx.register_desktop_executor(

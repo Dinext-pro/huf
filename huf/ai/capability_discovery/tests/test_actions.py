@@ -6,6 +6,7 @@ from unittest.mock import patch
 import frappe
 from frappe.tests import IntegrationTestCase
 
+from huf.ai import tool_registry
 from huf.ai.capability_discovery.actions import (
     _iter_app_api_module_paths,
     _iter_module_function_paths,
@@ -46,7 +47,12 @@ class TestCapabilityActions(IntegrationTestCase):
             "params": json.dumps({"type": "object", "properties": {}}),
         }
         fields.update(overrides)
-        doc = frappe.get_doc(fields).insert(ignore_permissions=True)
+        declared = {fields["provider_app"]: [{"function_path": fields["function_path"]}]}
+        with (
+            patch.object(tool_registry, "_hook_function_paths_cache", None),
+            patch.object(tool_registry, "get_tools_by_app", return_value=declared),
+        ):
+            doc = frappe.get_doc(fields).insert(ignore_permissions=True)
         self._tool_names.append(doc.name)
         return doc
 

@@ -36,19 +36,17 @@ class RunProvider:
     async def run(agent, enhanced_prompt, provider, model, context=None):
         provider_lower = provider.lower()
         original_exception = None
+        litellm = None
 
-        # Check deadline before dispatching (ST-09.3)
-        try:
-            budget = get_current_budget()
-            budget.check_deadline()
-        except RunBudgetExceeded:
-            raise
+        budget = get_current_budget()
+        budget.check_deadline()
 
         # 1. Default: Try to run via Unified LiteLLM Provider
         # This supports OpenAI, Anthropic, Google, and 100+ others automatically.
         try:
             from huf.ai.providers import litellm
             result = await litellm.run(agent, enhanced_prompt, provider, model, context=context)
+            budget.check_deadline()
             try:
                 result.provider_path = "litellm"
             except (AttributeError, TypeError):
@@ -76,6 +74,8 @@ class RunProvider:
             # Some other ImportError: re-raise
             raise
 
+        except RunBudgetExceeded:
+            raise
         except Exception as e:
             # Generic error from LiteLLM: log it, but allow fallback to custom provider
             frappe.log_error(
@@ -86,10 +86,13 @@ class RunProvider:
 
         # 2. For other providers, try to load custom provider module
         # This allows for future custom providers or gradual migration
+        budget.check_deadline()
         try:
             module_path = f"huf.ai.providers.{provider_lower}"
             module = frappe.get_module(module_path)
         except ImportError:
+            if litellm is not None and isinstance(original_exception, litellm.ProviderUnavailableError):
+                raise original_exception from None
             # Provider module doesn't exist - suggest using LiteLLM format
             frappe.throw(
                 _(
@@ -103,10 +106,15 @@ class RunProvider:
             frappe.throw(_(f"Provider {provider} is missing a run() function"))
 
         try:
-            return await _await_tagged(
+            budget.check_deadline()
+            result = await _await_tagged(
                 module.run(agent, enhanced_prompt, provider, model, context=context),
                 "legacy_fallback",
             )
+            budget.check_deadline()
+            return result
+        except RunBudgetExceeded:
+            raise
         except Exception:
             # If custom module existed but failed, raise the original LiteLLM error if present
             if original_exception:

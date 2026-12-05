@@ -15,6 +15,7 @@ from unittest.mock import Mock, patch
 
 from huf.ai.providers import litellm as litellm_module
 from huf.ai.providers.litellm import _sanitize_provider_error_message, run_stream
+from huf.ai.run_budget import RunBudgetExceeded
 
 SECRET = "sk-secret-123 invalid"
 
@@ -144,6 +145,17 @@ class TestPublicErrorChunks(unittest.TestCase):
         for exc in excs:
             with self.subTest(exc=type(exc).__name__):
                 self._round_exception_case(exc)
+
+    def test_expired_budget_emits_a_public_error(self):
+        completion = Mock(side_effect=AssertionError("deadline should prevent completion"))
+        expired_budget = Mock()
+        expired_budget.check_deadline.side_effect = RunBudgetExceeded("Run budget deadline exceeded")
+
+        with patch.object(litellm_module, "get_current_budget", return_value=expired_budget):
+            error = self._assert_public_no_secret(self._run(completion))
+
+        self.assertEqual(error["error"], "Run budget deadline exceeded")
+        completion.assert_not_called()
 
     def test_empty_response_is_public(self):
         async def empty(**kw):

@@ -260,13 +260,11 @@ def export_document_content(content: str, format: str, language: str = "markdown
 
 @frappe.whitelist(methods=["POST"])
 def preview_document_file(content: str, format: str, language: str = "markdown", title: str = "") -> dict:
-	"""Format preview for UNSAVED content: the exact bytes Export would save.
+	"""Render a downloadable format preview for unsaved content.
 
-	Same renderer, same inputs, same bytes as ``export_document_content``
-	(the DOCX writer is deterministic - fixed zip timestamps - so the two
-	calls hash-equal; ``sha256`` in both payloads lets a client prove it).
-	The client should still save the bytes it previewed rather than calling
-	export again, so what the user saw is what they get by construction.
+	Preview and export use the same renderer. The payload includes the bytes
+	and their SHA-256 so clients can save the exact file shown in the preview.
+	Separate renders of a PDF can contain different font subset timestamps.
 	"""
 	return _content_file(content, format, language, title, _("Content is too large to preview ({0} KB limit)."))
 

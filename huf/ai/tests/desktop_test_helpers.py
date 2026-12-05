@@ -5,6 +5,7 @@
 
 import contextvars
 import threading
+from unittest import mock
 
 import frappe
 
@@ -16,6 +17,13 @@ FP = "0123456789abcdef"
 # process). The wrappers below present it the way Huf Desktop does, so tests exercise the real
 # secret-gated endpoints instead of bypassing them. Pass ``lease_secret=None`` to present none.
 SECRETS = {}
+
+
+def extend_test_lease_lifetime(test_case):
+	"""Keep the simulated desktop connected during DB fixture setup without a heartbeat loop."""
+	lease_ttl = mock.patch.object(dx, "LEASE_TTL_S", dx.CATALOG_TTL_S)
+	lease_ttl.start()
+	test_case.addCleanup(lease_ttl.stop)
 
 
 def secret_of(executor_id):

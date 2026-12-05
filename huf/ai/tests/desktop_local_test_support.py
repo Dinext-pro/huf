@@ -82,6 +82,7 @@ class LocalBase(unittest.TestCase):
 		h.delete_docs(cls._docs + [("User", cls.user), ("User", cls.other)])
 
 	def setUp(self):
+		h.extend_test_lease_lifetime(self)
 		frappe.set_user(self.user)
 		self.exec_id = f"exec-lc-{frappe.generate_hash(length=10)}"
 

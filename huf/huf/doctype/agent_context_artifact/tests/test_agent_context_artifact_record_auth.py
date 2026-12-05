@@ -114,8 +114,9 @@ class TestAgentContextArtifactRecordAuth(IntegrationTestCase):
 		try:
 			from huf.ai.record_access import user_can_read_context_artifact
 
-			with patch("huf.permissions.has_capability", return_value=True):
+			with patch("huf.ai.record_access.has_capability", return_value=True) as has_capability:
 				assert user_can_read_context_artifact(artifact_doc, user="carol@example.com") is True
+			has_capability.assert_called_once_with("carol@example.com", "chat.view_all")
 		finally:
 			artifact_doc.delete()
 			conv_doc.delete()

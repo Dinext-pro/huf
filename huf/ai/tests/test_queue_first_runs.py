@@ -13,13 +13,19 @@ Covers:
 
 Run with: bench --site <site> run-tests --app huf --module huf.ai.tests.test_queue_first_runs
 """
+import asyncio
 import json
 import unittest
+from contextvars import copy_context
 from unittest.mock import MagicMock, call, patch
+
+import frappe
+from frappe import _dict
 
 from huf.ai.agent_integration import (
     _conversation_lock_key,
     _execute_agent_run,
+    _run_async_safely,
     _next_run_sequence,
     _run_queued_agent,
     recover_stalled_agent_runs,
@@ -29,6 +35,7 @@ from huf.ai import agent_chat
 from huf.ai import agent_scheduler
 from huf.ai.orchestration.planning import run_planning
 from huf.ai.flow_engine import _exec_agent_run
+from huf.ai.run_budget import get_current_budget, set_current_budget
 
 
 def _make_agent_doc(**overrides):
@@ -58,15 +65,6 @@ def _make_agent_doc(**overrides):
 
 class TestQueueFirstRuns(unittest.TestCase):
     def setUp(self):
-        # _execute_agent_run caches a RunBudget in a process-wide ContextVar. Built here
-        # from a MagicMock run doc, that budget (deadline_at=MagicMock) would otherwise
-        # leak into every later test in the shared ``bench run-tests`` process.
-        from huf.ai.run_budget import get_current_budget, set_current_budget
-
-        get_current_budget()  # make sure the ContextVar exists
-        _budget_var = get_current_budget._context_var
-        _budget_token = _budget_var.set(_budget_var.get())
-        self.addCleanup(_budget_var.reset, _budget_token)
         self.agent_doc = _make_agent_doc()
 
         self.conversation = MagicMock()
@@ -319,23 +317,61 @@ class TestQueueFirstRuns(unittest.TestCase):
     @patch("huf.ai.agent_integration.ConversationManager")
     @patch("huf.ai.agent_integration.frappe")
     def test_cancel_marker_before_execution_fails_run(
-        self, mock_frappe, mock_cm_cls, mock_manager_cls, mock_fail_started, _mock_cancelled
+        self, mock_frappe, mock_cm_cls, mock_manager_cls, mock_fail_started, mock_cancelled
     ):
         mock_frappe.session.user = "worker@example.com"
         mock_frappe.get_doc.side_effect = self._get_doc_side_effect()
-        mock_frappe.db._cursor.rowcount = 1
+        self.run_doc.status = "Started"
         mock_cm_cls.return_value = self.conv_manager
+        mock_frappe.flags = _dict(huf_current_agent_run_id="AR-PARENT")
 
-        result = _execute_agent_run(
-            agent_name="Test Agent",
-            run_id="AR-TEST-0001",
-            conversation_id="CONV-TEST-0001",
-            prompt="hello",
-        )
+        def assert_child_run_id(run_id):
+            self.assertEqual(mock_frappe.flags.huf_current_agent_run_id, run_id)
+            return True
 
-        self.assertTrue(result["cancelled"])
+        mock_cancelled.side_effect = assert_child_run_id
+
+        def run_with_caller_budget():
+            caller_budget = get_current_budget()
+            set_current_budget(caller_budget)
+            result = _execute_agent_run(
+                agent_name="Test Agent",
+                run_id="AR-TEST-0001",
+                conversation_id="CONV-TEST-0001",
+                prompt="hello",
+            )
+            self.assertIs(get_current_budget(), caller_budget)
+            return result
+
+        self.assertTrue(copy_context().run(run_with_caller_budget)["cancelled"])
+        self.assertEqual(mock_frappe.flags.huf_current_agent_run_id, "AR-PARENT")
         mock_fail_started.assert_called_once_with("AR-TEST-0001", "Cancelled by user")
         mock_manager_cls.assert_not_called()
+
+    def test_async_bridge_preserves_budget_and_run_id(self):
+        def init_worker(site):
+            frappe.local.site = site
+            frappe.local.flags = _dict()
+            frappe.local.session = _dict()
+
+        async def observe_worker_context():
+            return get_current_budget(), frappe.flags.get("huf_current_agent_run_id")
+
+        async def drive():
+            parent_budget = get_current_budget()
+            set_current_budget(parent_budget)
+            frappe.local.site = "localhost"
+            frappe.local.flags = _dict(huf_current_agent_run_id="AR-PARENT")
+            worker_budget, worker_run_id = _run_async_safely(observe_worker_context())
+            self.assertIs(worker_budget, parent_budget)
+            self.assertEqual(worker_run_id, "AR-PARENT")
+
+        with (
+            patch.object(frappe, "init", side_effect=init_worker),
+            patch.object(frappe, "connect"),
+            patch.object(frappe, "destroy"),
+        ):
+            asyncio.run(drive())
 
     @patch("huf.ai.agent_integration.frappe")
     def test_guarded_fail_queued_run_emits_to_run_owner(self, mock_frappe):

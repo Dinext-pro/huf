@@ -10,38 +10,18 @@ These tests verify that queries by conversation are efficient.
 import time
 
 import frappe
-from frappe.tests import UnitTestCase
+from frappe.tests import IntegrationTestCase
+
+from huf.ai.tests.factories import make_agent
 
 
-class TestAgentMessagePerf(UnitTestCase):
+class TestAgentMessagePerf(IntegrationTestCase):
     """Performance tests for Agent Message queries (requires ST-10.1 index)."""
 
     def setUp(self):
         """Create test conversations and messages."""
         super().setUp()
-        self.agent_doc = frappe.new_doc("Agent")
-        # Agent autonames off `agent_name` (field:agent_name), not the
-        # reserved `name` key -- setting `.name` directly leaves agent_name
-        # itself unset and naming fails with "Agent Name is required".
-        # There is no `agent_type` field on this doctype either (the real
-        # field is `agent_modality`); provider/model are mandatory unless
-        # agent_modality == "Voice".
-        self.agent_doc.agent_name = f"perf-test-agent-{time.time()}"
-        self.agent_doc.agent_modality = "Both"
-        self.agent_doc.provider = "OpenAI"
-        self.agent_doc.model = "gpt-4"
-        self.agent_doc.instructions = "Test agent fixture for message perf tests."
-        self.agent_doc.flags.ignore_permissions = True
-        self.agent_doc.insert()
-
-    def tearDown(self):
-        """Clean up test data."""
-        # Clean up agent first
-        if self.agent_doc:
-            try:
-                frappe.delete_doc("Agent", self.agent_doc.name, force=True)
-            except Exception:
-                pass
+        self.agent_doc = make_agent(instructions="Test agent fixture for message performance tests.")
 
     def _create_conversation(self, name):
         """Create a test conversation."""
