@@ -26,7 +26,7 @@ unset CYPRESS_RECORD_KEY DINEXT_RAVEN_CORPORATE_CHAT_ONLY
 readonly FRAPPE_SHA=de9b663eb808e8ffbe7d38a0a3233a45745831a6
 readonly ERPNEXT_SHA=548e80297397ba5d3ca4fb111a923fe784a37f4e
 readonly RAVEN_SHA=3de9620f9ca55c2b5a16a86a7b011cecaf34d543
-readonly ADAPTER_SHA=e4a6d0b3da99d0006a0c32f9d78bb9507d3f52a9
+readonly ADAPTER_SHA=5d737b702fc14fdf8edbbcfb9bef0d4ca18aeccf
 readonly SITE=localhost
 readonly BASE_URL=http://localhost:8000
 
