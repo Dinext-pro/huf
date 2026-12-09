@@ -2,7 +2,7 @@
 # For license information, please see license.txt
 
 """Regression test for ST-R1.4: the salvage `finally` block in
-`huf.ai.agent_integration.run_agent_stream` (~lines 3637-3672 on
+`huf.ai.agent.integration.run_agent_stream` (~lines 3637-3672 on
 origin/develop) already writes `status="Success"` with partial text when
 `full_response` is non-empty, and `status="Failed"` with "Stream
 disconnected before response was generated" when it is empty -- but that
@@ -29,7 +29,8 @@ import unittest
 from datetime import datetime, timedelta
 from unittest.mock import MagicMock, patch
 
-from huf.ai import agent_integration, run_control
+from huf.ai.agent import integration as agent_integration
+from huf.ai import run_control
 from huf.ai.run_budget import RunBudget, RunBudgetExceeded, get_current_budget
 
 
@@ -184,6 +185,9 @@ class TestStreamSalvageOnDisconnect(unittest.TestCase):
 			patch.object(agent_integration.frappe.db, "sql", _fake_sql, create=True),
 			patch.object(agent_integration.frappe.db, "get_value", _fake_get_value, create=True),
 			patch.object(agent_integration.frappe.db, "count", lambda *a, **k: 0, create=True),
+			# RunBudget reads Agent Settings before the run is written; loading that doctype's meta would
+			# go through the faked get_value above. None means "use the budget defaults".
+			patch.object(agent_integration.frappe.db, "get_single_value", lambda *a, **k: None, create=True),
 			patch.object(agent_integration.frappe, "log_error", lambda *a, **k: None, create=True),
 			patch.object(agent_integration.frappe, "logger", lambda *a, **k: MagicMock(), create=True),
 			patch.object(agent_integration, "assert_agent_access", lambda *a, **k: None),

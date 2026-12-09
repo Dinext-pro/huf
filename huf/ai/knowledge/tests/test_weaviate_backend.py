@@ -18,6 +18,10 @@ from dataclasses import dataclass
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
+# Stubs must not outlive this module: they are taken out of sys.modules once the
+# code under test is imported, and put back only while these tests run.
+_before = set(sys.modules)
+
 try:
 	import frappe
 except ImportError:  # standalone run outside a bench: install a minimal fake
@@ -62,6 +66,23 @@ except ImportError:  # standalone run outside a bench: install a minimal fake
 from huf.ai.knowledge.backends import llamaindex_base as lb
 from huf.ai.knowledge.backends import weaviate_backend as wb
 from huf.ai.knowledge.backends.weaviate_backend import WeaviateBackend
+
+_stubs = {
+	name: sys.modules.pop(name)
+	for name, module in list(sys.modules.items())
+	if name not in _before and name.split(".")[0] in ("frappe", "llama_index") and not hasattr(module, "__file__")
+}
+_run_patch = patch.dict(sys.modules, _stubs)
+
+
+def setUpModule():
+	if _stubs:
+		_run_patch.start()
+
+
+def tearDownModule():
+	if _stubs:
+		_run_patch.stop()
 
 
 @dataclass
@@ -422,13 +443,14 @@ class TestWeaviateBackend(unittest.TestCase):
 		self.assertEqual(self.backend.delete_chunks("input_1"), 0)
 		self.mock_vector_store.delete_nodes.assert_not_called()
 
-	def test_delete_chunks_error_returns_zero(self):
-		"""A Weaviate failure during delete is logged and reported as 0."""
+	def test_delete_chunks_error_propagates(self):
+		"""A Weaviate failure during delete propagates so re-index never appends duplicates."""
 		self._initialize()
 		self.mock_collection.aggregate.over_all.return_value = SimpleNamespace(total_count=3)
 		self.mock_vector_store.delete_nodes.side_effect = RuntimeError("boom")
 
-		self.assertEqual(self.backend.delete_chunks("input_1"), 0)
+		with self.assertRaises(RuntimeError):
+			self.backend.delete_chunks("input_1")
 
 	def test_clear(self):
 		"""Clear deletes all site+source chunks via the adapter, scoped."""

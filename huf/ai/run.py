@@ -36,8 +36,8 @@ class RunProvider:
     async def run(agent, enhanced_prompt, provider, model, context=None):
         provider_lower = provider.lower()
         original_exception = None
-        litellm = None
 
+        # Check deadline before dispatching (ST-09.3)
         budget = get_current_budget()
         budget.check_deadline()
 
@@ -77,22 +77,23 @@ class RunProvider:
         except RunBudgetExceeded:
             raise
         except Exception as e:
-            # Generic error from LiteLLM: log it, but allow fallback to custom provider
+            # A LiteLLM/provider failure (404 retired model, 429 spend cap, 401, 5xx, timeout)
+            # must surface as a failure. It must never be masked by re-calling a legacy
+            # provider module and storing whatever that returns as a successful reply.
+            # The legacy path below is reserved for the case where LiteLLM cannot be used
+            # at all (the ImportError branch above), never for API errors.
             frappe.log_error(
                 frappe.get_traceback(),
                 f"LiteLLM Provider Error: {provider}",
             )
-            original_exception = e
+            raise
 
         # 2. For other providers, try to load custom provider module
         # This allows for future custom providers or gradual migration
-        budget.check_deadline()
         try:
             module_path = f"huf.ai.providers.{provider_lower}"
             module = frappe.get_module(module_path)
         except ImportError:
-            if litellm is not None and isinstance(original_exception, litellm.ProviderUnavailableError):
-                raise original_exception from None
             # Provider module doesn't exist - suggest using LiteLLM format
             frappe.throw(
                 _(
@@ -106,15 +107,10 @@ class RunProvider:
             frappe.throw(_(f"Provider {provider} is missing a run() function"))
 
         try:
-            budget.check_deadline()
-            result = await _await_tagged(
+            return await _await_tagged(
                 module.run(agent, enhanced_prompt, provider, model, context=context),
                 "legacy_fallback",
             )
-            budget.check_deadline()
-            return result
-        except RunBudgetExceeded:
-            raise
         except Exception:
             # If custom module existed but failed, raise the original LiteLLM error if present
             if original_exception:
@@ -135,7 +131,7 @@ class RunProvider:
         function does not execute any of its body and does not need `await` --
         it synchronously returns an async-generator object, with all real work
         deferred until the caller does `async for chunk in stream`. The one
-        caller (`huf/ai/agent_integration.py`, `stream = RunProvider.run_stream(...)`
+        caller (`huf/ai/agent/integration.py`, `stream = RunProvider.run_stream(...)`
         followed by `async for` over it) already consumes it that way, so no
         change is needed here.
         """

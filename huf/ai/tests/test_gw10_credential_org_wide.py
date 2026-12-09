@@ -5,11 +5,12 @@ This test suite verifies that the org-wide credential scope is maintained:
 - Credential lookup succeeds without per-agent or per-user filtering
 - The design choice is explicitly locked in to prevent future regressions
 
-See: Tracks/safwan-erooth.IntegrationsGatewaysAudit/findings/GW-10-decision.md
+See: the GW-10-decision note in the IntegrationsGatewaysAudit workspace track
 """
 
 import frappe
 from frappe.tests import IntegrationTestCase
+from huf.testing.factories import ensure_ai_model
 from huf.ai.tools.credentials import require_credential, update_last_error
 
 
@@ -75,6 +76,7 @@ class TestGW10OrgWideCredentialScope(IntegrationTestCase):
 		self.integration_doc.insert()
 
 		# Create an Agent with the non-admin test user as owner
+		ensure_ai_model("gpt-4", "OpenAI")
 		self.agent_name = "test_agent_gw10"
 		if frappe.db.exists("Agent", self.agent_name):
 			frappe.delete_doc("Agent", self.agent_name)
@@ -99,7 +101,7 @@ class TestGW10OrgWideCredentialScope(IntegrationTestCase):
 			"tool_name": self.tool_name,
 			"tool_type": "Miscellaneous",
 			"types": "Custom Function",
-			"function_path": "huf.ai.test_tools.echo",
+			"function_path": "huf.testing.tool_testing.echo",
 			"description": "Test tool for GW-10 credential resolution",
 			"owner": "Administrator",
 			"disabled": 0,

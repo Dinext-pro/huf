@@ -8,11 +8,15 @@ Each entry is a dict with:
   - category: Agent Tool Type label
   - parameters: list of parameter definitions
 """
-
+from huf.ai.tools import telegram_admin_spec, telegram_tool_spec
+from huf.ai.tools.integration.registry_entries import with_service as _with_service
+from huf.ai.tools.s3.registry import S3_TOOLS
+from huf.ai.tools.messaging.outbound_actions import flag_outbound as _flag_outbound
+from huf.ai.tools.channel_specs import CHANNEL_TOOLS, COMMERCE_TOOLS, HANDOFF_TOOLS, LMS_TOOLS  # noqa: F401 (re-exported)
 
 # Array parameters whose elements are objects (the doctype row has no item-type field, so the schema
 # builders look the fieldname up here instead of declaring every array as an array of strings).
-OBJECT_ARRAY_PARAMS = frozenset({"edits", "nodes", "edges", "data", "questions"})
+OBJECT_ARRAY_PARAMS = frozenset({"edits", "nodes", "edges", "data", "questions", "commands"})
 
 
 def is_registry_function_path(function_path):
@@ -205,41 +209,28 @@ TELEGRAM_TOOLS = [
 	{
 		"tool_name": "telegram",
 		"description": (
-			"Manage a Telegram bot. Actions: send_message (chat_id or recipient_name, text/message, parse_mode), "
-			"reply_to_message (chat_id or recipient_name, text/message, reply_to_message_id), "
-			"send_photo (chat_id or recipient_name, photo/file/file_url, caption), "
-			"send_document (chat_id or recipient_name, document/file/file_url, caption), "
-			"edit_message_text (chat_id or recipient_name, message_id, text/message), "
-			"delete_message (chat_id or recipient_name, message_id), "
-			"get_updates (offset, limit), get_chat_info (chat_id or recipient_name), get_me, "
-			"set_webhook (url, secret_token), delete_webhook. "
-			"Use get_integration_recipient to resolve a human name to a Telegram chat ID."
+			"Manage a Telegram bot: send text, media, polls and other messages, edit or delete them, react, read chat "
+			"info, files and recent messages. In a Telegram gateway conversation chat_id is optional and defaults to the "
+			"current chat (other chats are refused unless the gateway allows them; sends are capped per run and per day; "
+			"get_updates, set_webhook and delete_webhook are not available). "
+			"Chat-state changes (pinning, unpinning, forum topic management) are NOT in this tool: use telegram_admin "
+			"pin/unpin (owner-run + human Approve) or ask a chat admin. "
+			"Pass ONLY the arguments listed for the action (? = optional); an unknown argument, a missing required "
+			"argument or a wrongly typed value is refused with invalid_argument (naming the valid arguments) before "
+			"anything is sent. "
+			"Media sources: Telegram file_id, public https URL, or a Frappe File name/file_url (max 50 MB, photos 10 MB). "
+			"send_speech synthesizes speech with the agent's TTS model and sends a voice note (errors if no TTS is "
+			"configured; then send text). "
+			"set_reaction needs emoji, or remove=true to clear. "
+			"Editing a message removes its buttons unless reply_markup is passed again. "
+			"send_checklist needs business access enabled on the gateway. "
+			"get_file saves to a private Frappe File (max 20 MB) and returns file_url. "
+			"Use get_integration_recipient to resolve a human name to a Telegram chat ID. "
+			"Arguments per action: " + telegram_tool_spec.usage_summary() + "."
 		),
 		"function_path": "huf.ai.tools.telegram.handle_action",
 		"category": "Communication Tools",
-		"parameters": [
-			_action(
-				"send_message|reply_to_message|send_photo|send_document|"
-				"edit_message_text|delete_message|get_updates|get_chat_info|get_me|set_webhook|delete_webhook"
-			),
-			_p("chat_id", description="Telegram chat/channel ID (numeric or @username). Alternative to recipient_name."),
-			_p("recipient_name", description="Human-friendly recipient name from Integration Settings (alternative to chat_id)."),
-			_p("message", description="Message text (alias for text)."),
-			_p("text", description="Message or edited text."),
-			_p("photo", description="Photo source: Telegram file_id, public URL, or Frappe File docname/file_url."),
-			_p("document", description="Document source: Telegram file_id, public URL, or Frappe File docname/file_url."),
-			_p("file", description="Generic file source alias for photo/document."),
-			_p("file_url", description="Public file URL alias for photo/document."),
-			_p("caption", description="Caption for photo/document messages."),
-			_p("parse_mode", description="Text formatting: Markdown, HTML, or MarkdownV2."),
-			_p("reply_to_message_id", type="integer", description="Message ID to reply to."),
-			_p("message_id", type="integer", description="Message ID to edit or delete."),
-			_p("url", description="Webhook URL for set_webhook."),
-			_p("secret_token", description="Secret token for webhook verification."),
-			_p("offset", type="integer", description="Update offset for get_updates."),
-			_p("limit", type="integer", description="Max updates for get_updates (max 100)."),
-			_p("disable_notification", type="boolean", description="Send message silently."),
-		],
+		"parameters": telegram_tool_spec.registry_parameters(_p),
 	},
 ]
 
@@ -247,25 +238,87 @@ WHATSAPP_TOOLS = [
 	{
 		"tool_name": "whatsapp",
 		"description": (
-			"Manage WhatsApp Business messaging via the Meta Cloud API. Actions: "
-			"send_message (to/recipient/phone_number, message/text), "
-			"send_template (to/recipient, template_name, language_code), "
-			"list_messages (to, from, limit), get_account_info."
+			"Manage WhatsApp Business messaging via the Meta Cloud API, always through the gateway this conversation belongs to "
+			"(it cannot be chosen). The recipient 'to' is optional on every send_* action: leave it out to send to the person you are talking to in this conversation (the default; other numbers are refused unless the gateway allows them), so never ask the user for their phone number. Actions: "
+			"send_message (to/recipient/phone_number, message/text; free-form sends outside the "
+			"24h window may be refused), "
+			"send_media (to, kind image|document|audio|video|sticker, link or media_id or file_url/file_id of a Huf File from this conversation, caption, filename; same 24h window rules as send_message), "
+			"send_image / send_video / send_audio / send_document / send_sticker (media actions with the kind preset: to, link or media_id or file_url/file_id of a Huf File, e.g. from generate_image / generate_audio; caption for image, video and document; filename for document; voice=true for an audio voice note), "
+			"send_location (to, latitude, longitude, name, address), "
+			"send_contact (to, contact_name, contact_phone, contact_email, contact_org; or contacts as a JSON list), "
+			"send_reaction (to, message_id of the customer's message, emoji; remove=true removes the reaction), "
+			"send_buttons (to, body, buttons [{id, title}] up to 3, optional header and footer), "
+			"send_list (to, body, button_text, sections [{title, rows: [{id, title, description}]}] up to 10 rows, optional header and footer), "
+			"send_cta_url (to, body, display_text, url, optional header and footer). "
+			"All send_* media, location, contact, reaction and interactive actions are free-form: they need an open 24h window (or the gateway's proactive-send setting), are refused for contacts who opted out, and are validated against Meta's limits before sending; "
+			"send_template (to/recipient, template_name, language_code, parameters, header_params, button_params, carousel_params for carousel templates), "
+			"list_messages (to: the contact, limit, cursor; newest first, each item has the wamid in message_id), get_account_info, "
+			"list_templates (status; rows include review status and rejection reason), "
+			"create_template (template_name, category, language_code, body, sample_values, optional header_type/header/sample, "
+			"footer, buttons; saves a DRAFT that a human must approve before it is submitted to Meta - returns "
+			"status pending_review and the draft name; may be refused by server policy), "
+			"get_template_status (template_name: a template name or the draft name returned by create_template; "
+			"returns status, rejection reason, quality and draft approval state)."
 		),
 		"function_path": "huf.ai.tools.whatsapp.handle_action",
 		"category": "Communication Tools",
 		"parameters": [
-			_action("send_message|send_template|list_messages|get_account_info"),
-			_p("to", description="Recipient phone number (E.164). Alias: recipient, phone_number."),
+			_action(
+				"send_message|send_media|send_image|send_video|send_audio|send_document|send_sticker|send_location|send_contact|"
+				"send_reaction|send_buttons|send_list|send_cta_url|send_template|list_messages|get_account_info|list_templates|"
+				"create_template|get_template_status"
+			),
+			_p("to", description="Optional recipient phone number (E.164). Omit it to send to the person in this conversation. Alias: recipient, phone_number."),
 			_p("recipient", description="Alias for 'to'."),
 			_p("phone_number", description="Alias for 'to'."),
 			_p("message", description="Message text for send_message. Alias: text."),
 			_p("text", description="Alias for 'message'."),
-			_p("template_name", description="Template name for send_template."),
-			_p("language_code", description="Template language code for send_template (default 'en')."),
-			_p("limit", type="integer", description="Max messages to return for list_messages (default 20)."),
-			_p("phone_number_id", description="Override the configured WhatsApp Phone Number ID."),
-			_p("access_token", description="Override the configured Meta access token."),
+			_p("template_name", description="Template name for send_template, or the new template's name for create_template."),
+			_p("category", description="Template category for create_template: MARKETING or UTILITY."),
+			_p("language_code", description="Template language code, e.g. 'en' or 'en_US' (default 'en')."),
+			_p("body", description="create_template: template body text (use {{1}}, {{2}} for variables). send_buttons / send_list / send_cta_url: the message text (buttons and cta_url max 1024, list max 4096)."),
+			_p("sample_values", description="Comma-separated example values for the body placeholders (create_template)."),
+			_p("header_type", description="Optional template header type for create_template: TEXT, IMAGE or DOCUMENT."),
+			_p("header", description="create_template: header text for a TEXT header (at most one {{1}} variable, 60 chars). send_buttons / send_list / send_cta_url: optional header text (max 60)."),
+			_p("sample", description="Header example: example value for a TEXT header variable, or an https URL of a sample file for IMAGE/DOCUMENT."),
+			_p("footer", description="Optional footer (60 chars, no variables) for create_template, send_buttons, send_list and send_cta_url."),
+			_p(
+				"buttons",
+				type="array",
+				description="create_template: buttons [{type: QUICK_REPLY|URL|PHONE_NUMBER, text (25 chars), url, example, phone_number}] (max 3 quick replies or 2 call-to-action buttons). send_buttons: reply buttons [{id (max 256), title (max 20, unique)}], 1 to 3.",
+			),
+			_p("header_params", type="array", description="send_template header parameter: one text value, or one {type: image|document, link} object."),
+			_p("button_params", type="array", description="send_template URL button parameters: [{index: 0, sub_type: 'url', text: '<url suffix>'}]."),
+			_p("carousel_params", type="array", description="send_template for a media-carousel template: one entry per card, [{header: {id} or {link} or an https URL, body: [values], buttons: [{index, sub_type: 'url'|'quick_reply', text}]}] in card order (2-10 cards). A JSON list or {cards: [...]} also works."),
+			_p("kind", description="Media kind for send_media: image, document, audio, video or sticker (the send_image/send_video/... actions set it for you)."),
+			_p("link", description="Public https URL of the media (send_media, send_image, send_video, send_audio, send_document, send_sticker). Give only one of link, media_id, file_url, file_id."),
+			_p("file_url", description="Media actions: file_url (/private/files/... or /files/...) of a Huf File created in this conversation (e.g. generate_image / generate_audio output) or uploaded by the user. Give exactly one of link, media_id, file_url, file_id. Other files are refused."),
+			_p("file_id", description="Media actions: name (id) of a Huf File, same rules as file_url. send_voice_note converts non-Ogg audio to Ogg/Opus when the server has ffmpeg."),
+			_p("media_id", description="Meta media id of already uploaded media, instead of link (media actions)."),
+			_p("caption", description="Caption for image, video and document (max 1024 characters). Not allowed for audio or stickers."),
+			_p("filename", description="Filename shown for a document (include the extension, e.g. report.pdf)."),
+			_p("voice", type="boolean", description="send_audio: true sends the audio as a voice note (must be Ogg/Opus)."),
+			_p("latitude", type="number", description="send_location: latitude in decimal degrees, -90 to 90."),
+			_p("longitude", type="number", description="send_location: longitude in decimal degrees, -180 to 180."),
+			_p("name", description="send_location: place name (max 100 characters)."),
+			_p("address", description="send_location: place address (max 300 characters)."),
+			_p("contact_name", description="send_contact: the person's full name (required unless contacts is given)."),
+			_p("contact_phone", description="send_contact: phone number in international format."),
+			_p("contact_email", description="send_contact: email address."),
+			_p("contact_org", description="send_contact: company name."),
+			_p("contacts", type="array", description="send_contact: full contact objects [{name: {formatted_name}, phones: [{phone, type}], emails, urls, org}] (alternative to the contact_* fields)."),
+			_p("message_id", description="send_reaction: id (wamid...) of the customer's message to react to; it must be at most 30 days old."),
+			_p("emoji", description="send_reaction: exactly one emoji. Use remove=true (or an empty emoji) to remove the reaction."),
+			_p("remove", type="boolean", description="send_reaction: true removes your reaction."),
+			_p("button_text", description="send_list: label of the button that opens the list (max 20 characters)."),
+			_p("sections", type="array", description="send_list: [{title (max 24), rows: [{id (max 200), title (max 24), description (max 72)}]}]. At most 10 rows in total; title required when there are several sections."),
+			_p("display_text", description="send_cta_url: button label (max 20 characters)."),
+			_p("url", description="send_cta_url: the https:// address the button opens. Alias of link for media actions."),
+			_p("reply_to", description="Optional wamid of a message to quote in the reply (not for reactions)."),
+			_p("idempotency_key", description="Optional, any send action: the same key sends once (for 24h) and a repeat returns the original result with deduplicated=true. Without it, a retry of the same tool call is deduplicated automatically."),
+			_p("limit", type="integer", description="Max messages to return for list_messages (default 20, at most 50)."),
+			_p("cursor", description="list_messages: pass the next_cursor of the previous page to get older messages."),
+			_p("status", description="Filter for list_templates by approval status, e.g. APPROVED or PENDING."),
 		],
 	},
 ]
@@ -618,6 +671,21 @@ FRAPPE_GENERIC_TOOLS = [
             _p("order_by", description="SQL-style order-by clause"),
         ],
     },
+]
+
+HTTP_TOOLS = [
+	{
+		"tool_name": "http_request",
+		"description": "Make an outbound HTTP request to a public URL. Private/internal addresses are blocked, redirects are re-validated, Guest users are blocked. Returns JSON {success, status_code, headers, body}; success is false for non-2xx.",
+		"function_path": "huf.ai.http_handler.http_request",
+		"category": "Developer Tools",
+		"parameters": [
+			_p("url", required=True, description="Absolute http(s) URL"),
+			_p("method", description="GET, POST, PUT, PATCH, DELETE or HEAD (default GET)"),
+			_p("headers", type="object", description="Request headers as a JSON object"),
+			_p("body", description="Request body: JSON object/array or raw string"),
+		],
+	},
 ]
 
 GMAIL_TOOLS = [
@@ -1424,6 +1492,14 @@ BUILDER_TOOLS = [
 		],
 	},
 	{
+		"tool_name": "delegate_to_agent",
+		"description": "Run an existing agent for the current user in its own new conversation and return its answer (waits up to ~75s, else returns a link). Use after find_existing_agents for data/report tasks.",
+		"function_path": "huf.ai.tools.hub.delegate.delegate_to_agent",
+		"category": "Builder",
+		"parameters": [_p("target_agent_name", required=True, description="Exact name of the agent to run"),
+			_p("prompt", required=True, description="The user's request, passed to that agent as its prompt")],
+	},
+	{
 		"tool_name": "get_agent",
 		"description": (
 			"Get a single Agent's summary (read-only) — agent_name, description, provider, "
@@ -2100,16 +2176,32 @@ FRAPPE_CLOUD_TOOLS = [
 	},
 ]
 
-def _with_service(tools: list[dict], service: str) -> list[dict]:
-	"""Stamp the owning Integration Service key onto each tool definition.
-
-	Tools are already grouped one list per service in this file, so the
-	association is declared once here instead of repeated on every entry. The
-	key must match an `Integration Service` docname, because that link is what
-	lets the UI tell a user which account a tool needs before they attach it.
-	An entry that already names a service keeps its own value.
-	"""
-	return [{**tool, "service": tool.get("service") or service} for tool in tools]
+TELEGRAM_ADMIN_TOOLS = [
+	{
+		"tool_name": "telegram_admin",
+		"description": (
+			"Telegram group administration, bot profile and secretary (business) actions. Only inside a Telegram gateway "
+			"conversation and only the groups the gateway admin enabled; otherwise refused with action_not_permitted. "
+			"The bot must be an admin with the needed right in the target chat (chat_id defaults to the current chat). "
+			"EVERY state change (all actions except get_admins and get_business_connection) is accepted only from a bound "
+			"admin's private cockpit chat and returns pending_human_approval: it runs only after a human Admin presses "
+			"Approve in Telegram (there is no confirm argument: passing confirm or confirmation_token is refused; do not retry). From any other "
+			"chat it is refused with owner_required: ask a bound admin instead. Business actions and set_chat_menu_button "
+			"with a chat_id obey the gateway recipient scope and send "
+			"caps. Never targets paired admins; ban/restrict/promote never target chat admins. Capped per run. "
+			"Group actions: ban..get_admins; profile: set_my_*; business: *_business_*. "
+			"Pass ONLY the arguments listed for the action (? = optional); anything else is refused before any approval is "
+			"requested, and a required argument that is missing is refused. For set_my_name / set_my_description / "
+			"set_my_short_description the value argument must be present: an explicit empty string is the only way to clear, "
+			"a missing argument never clears. Arguments per action: "
+			+ telegram_admin_spec.usage_summary()
+			+ "."
+		),
+		"function_path": "huf.ai.tools.telegram_admin_tools.handle_action",
+		"category": "Communication Tools",
+		"parameters": telegram_admin_spec.registry_parameters(_p),
+	},
+]
 
 
 DOCUMENT_ARTIFACT_TOOLS = [
@@ -2711,6 +2803,7 @@ LAZY_DISCOVERY_TOOLS = [
 ALL_INTEGRATION_TOOLS = (
 	# Platform capabilities — no external account to connect.
 	RECIPIENT_TOOLS
+	+ HANDOFF_TOOLS
 	+ CRM_TOOLS
 	+ HELPDESK_TOOLS
 	+ RAVEN_TOOLS
@@ -2729,11 +2822,13 @@ ALL_INTEGRATION_TOOLS = (
 	+ DESKTOP_PROCESS_TOOLS
 	+ DESKTOP_LOCAL_MCP_TOOLS
 	+ LAZY_DISCOVERY_TOOLS
+	+ HTTP_TOOLS
 	# Tools backed by a connectable service. Keys match Integration Service
 	# docnames and the SERVICE_NAME each tool module uses for credentials.
 	+ _with_service(SLACK_TOOLS, "slack")
 	+ _with_service(GOOGLE_CHAT_TOOLS, "google_chat")
 	+ _with_service(TELEGRAM_TOOLS, "telegram")
+	+ _with_service(TELEGRAM_ADMIN_TOOLS, "telegram")
 	+ _with_service(WHATSAPP_TOOLS, "whatsapp")
 	+ _with_service(MESSENGER_TOOLS, "messenger")
 	+ _with_service(GITHUB_TOOLS, "github")
@@ -2746,8 +2841,10 @@ ALL_INTEGRATION_TOOLS = (
 	+ _with_service(GOOGLE_PLACES_TOOLS, "google_maps")
 	+ _with_service(GOOGLE_DRIVE_TOOLS, "google_drive")
 	+ _with_service(GOOGLE_MEET_TOOLS, "google_meet")
+	+ _with_service(S3_TOOLS, "S3")
 	+ _with_service(SERP_HOTEL_TOOLS, "serpapi")
 	+ _with_service(SERP_REVIEW_TOOLS, "serpapi")
 	+ _with_service(SERP_YOUTUBE_TOOLS, "serpapi")
 	+ FRAPPE_CLOUD_TOOLS  # entries already declare service="frappe_cloud"
 )
+ALL_INTEGRATION_TOOLS = _flag_outbound((*ALL_INTEGRATION_TOOLS, *CHANNEL_TOOLS))

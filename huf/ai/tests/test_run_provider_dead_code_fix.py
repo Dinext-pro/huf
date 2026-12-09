@@ -27,8 +27,10 @@ prove:
    unawaited, the `except` block never ran for this case, and the caller
    would instead see the coroutine's exception surface only when it awaited
    the returned object itself -- never routing through the fallback.
-3. A missing fallback preserves the primary provider's public error. An exhausted
-   deadline stops dispatch before any fallback.
+3. When no fallback module exists (`frappe.get_module` raises `ImportError`),
+   the original litellm exception still propagates out of `RunProvider.run`
+   (proving the exception truly reached the `except Exception as e:` handler
+   and was captured as `original_exception`, not silently swallowed).
 4. `RunProvider.run_stream` is unchanged (still a plain `def`) and its
    in-repo docstring documents why that is safe (async-generator function,
    not a coroutine function) rather than the same bug.
@@ -37,23 +39,38 @@ Run standalone (no bench) from the repo root:
     PYTHONPATH=. python3 huf/ai/tests/test_run_provider_dead_code_fix.py -v
 """
 
+import asyncio
+import contextlib
 import inspect
 import pathlib
 import sys
 import unittest
-from datetime import datetime, timedelta
-from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
-sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / "testing"))
 import _stub_env  # noqa: E402
 
 _stub_env.install()
 
-import huf.ai.providers as providers  # noqa: E402
 import huf.ai.run as run_module  # noqa: E402
 from huf.ai.run import RunProvider  # noqa: E402
-from huf.ai.run_budget import RunBudget, RunBudgetExceeded  # noqa: E402
+
+
+@contextlib.contextmanager
+def _litellm_module(fake):
+    """Make ``from huf.ai.providers import litellm`` resolve to ``fake``.
+
+    Patching only ``sys.modules`` is not enough once the real submodule has been imported
+    anywhere in the process: the import then resolves the attribute on the package, so the
+    stub is ignored and the real provider runs.
+    """
+    import huf.ai.providers as providers_pkg
+
+    with patch.dict(sys.modules, {"huf.ai.providers.litellm": fake}), patch.object(
+        providers_pkg, "litellm", fake, create=True
+    ):
+        yield
+
 
 
 class _BoomFromInsideLLMCall(Exception):
@@ -80,117 +97,79 @@ class TestRunProviderRunIsAsync(unittest.TestCase):
 
 
 class TestRunProviderCatchesRealLLMFailures(unittest.IsolatedAsyncioTestCase):
-    async def test_exception_inside_litellm_coroutine_reaches_fallback(self):
-        provider_error = _BoomFromInsideLLMCall("simulated real LLM call failure")
-        primary = SimpleNamespace(run=AsyncMock(side_effect=provider_error))
-        fallback = SimpleNamespace(run=AsyncMock(side_effect=RuntimeError("fallback failed")))
+    """The key regression test: proves the except block (and therefore the
+    fallback branch) is reachable from a real in-coroutine litellm failure."""
 
-        with (
-            patch.object(providers, "litellm", primary, create=True),
-            patch.object(run_module.frappe, "get_module", return_value=fallback) as get_module,
-            patch.object(run_module.frappe, "log_error"),
-        ):
-            with self.assertRaises(_BoomFromInsideLLMCall) as result:
-                await RunProvider.run(MagicMock(), "prompt", "MyProvider", "some-model")
+    async def test_litellm_failure_propagates_and_never_reaches_legacy_fallback(self):
+        """FIX-E: an API failure from inside the litellm coroutine must surface
+        as the same exception; the legacy provider module must NOT be called
+        (it used to return error text that was stored as a successful reply)."""
 
-        self.assertIs(result.exception, provider_error)
-        get_module.assert_called_once_with("huf.ai.providers.myprovider")
-        fallback.run.assert_awaited_once()
+        async def raising_litellm_run(agent, prompt, provider, model, context=None):
+            raise _BoomFromInsideLLMCall("simulated real LLM call failure")
 
-    async def test_missing_fallback_surfaces_the_original_public_provider_error(self):
-        from huf.ai.providers.litellm import ProviderUnavailableError
+        fake_litellm_module = MagicMock()
+        fake_litellm_module.run = raising_litellm_run
 
-        provider_error = ProviderUnavailableError(
-            "The AI provider is temporarily unavailable.", log_message="private provider detail",
-        )
-        primary = SimpleNamespace(
-            run=AsyncMock(side_effect=provider_error), ProviderUnavailableError=ProviderUnavailableError,
-        )
+        fallback_called = {"value": False}
 
-        with (
-            patch.object(providers, "litellm", primary, create=True),
-            patch.object(run_module, "_", side_effect=lambda text: text),
-            patch.object(run_module.frappe, "get_module", side_effect=ImportError("no fallback")),
-            patch.object(run_module.frappe, "log_error"),
-            patch.object(run_module.frappe, "throw", side_effect=run_module.frappe.ValidationError),
-        ):
-            with self.assertRaises(ProviderUnavailableError) as result:
-                await RunProvider.run(MagicMock(), "prompt", "MyProvider", "some-model")
+        async def fallback_run(agent, prompt, provider, model, context=None):
+            fallback_called["value"] = True
+            return MagicMock(final_output="Gemini API Error: 429")
 
-        self.assertIs(result.exception, provider_error)
-        self.assertNotIn("private provider detail", str(result.exception))
+        fake_fallback_module = MagicMock()
+        fake_fallback_module.run = fallback_run
 
-    async def test_exhausted_budget_prevents_fallback(self):
-        deadline_error = RunBudgetExceeded("Run budget deadline exceeded")
-        primary = SimpleNamespace(run=AsyncMock(side_effect=deadline_error))
-        fallback = SimpleNamespace(run=AsyncMock(return_value=SimpleNamespace(final_output="late")))
+        real_get_module = run_module.frappe.get_module
 
-        with (
-            patch.object(providers, "litellm", primary, create=True),
-            patch.object(run_module.frappe, "get_module", return_value=fallback) as get_module,
-            patch.object(run_module.frappe, "log_error"),
-        ):
-            with self.assertRaises(RunBudgetExceeded) as result:
-                await RunProvider.run(MagicMock(), "prompt", "MyProvider", "some-model")
+        def fake_get_module(module_path):
+            if module_path == "huf.ai.providers.myprovider":
+                return fake_fallback_module
+            return real_get_module(module_path)
 
-        self.assertIs(result.exception, deadline_error)
-        get_module.assert_not_called()
+        with _litellm_module(fake_litellm_module), patch.object(run_module.frappe, "get_module", side_effect=fake_get_module), \
+           patch.object(run_module.frappe, "log_error", MagicMock()):
 
-    async def test_expired_primary_failure_does_not_start_fallback(self):
-        start = datetime(2026, 1, 1)
-        deadline = start + timedelta(seconds=1)
-        budget = RunBudget(deadline, 10, 0, [], 0)
+            agent = MagicMock()
+            with self.assertRaises(_BoomFromInsideLLMCall):
+                await RunProvider.run(agent, "prompt", "MyProvider", "some-model", context=None)
 
-        async def fail_after_deadline(*args, **kwargs):
-            clock.now.return_value = deadline + timedelta(seconds=1)
-            raise _BoomFromInsideLLMCall("primary unavailable")
+        self.assertFalse(fallback_called["value"], "legacy fallback must not mask a LiteLLM failure")
 
-        def raise_frappe_error(message, exception_type):
-            raise exception_type(message)
+    async def test_provider_unavailable_error_is_not_swallowed(self):
+        from huf.ai.providers.errors import ProviderError
 
-        primary = SimpleNamespace(run=fail_after_deadline)
-        with (
-            patch("huf.ai.run_budget.datetime", wraps=datetime) as clock,
-            patch.object(run_module, "get_current_budget", return_value=budget),
-            patch.object(providers, "litellm", primary, create=True),
-            patch.object(run_module.frappe, "get_module") as get_module,
-            patch.object(run_module.frappe, "log_error"),
-            patch.object(run_module.frappe, "throw", side_effect=raise_frappe_error),
-        ):
-            clock.now.return_value = start
-            with self.assertRaises(RunBudgetExceeded):
-                await RunProvider.run(MagicMock(), "prompt", "MyProvider", "some-model")
+        async def raising_litellm_run(agent, prompt, provider, model, context=None):
+            raise ProviderError("quota_exceeded", status_code=429, detail="429 spend cap")
 
-        get_module.assert_not_called()
-
-    async def test_fallback_budget_failure_takes_precedence(self):
-        primary_error = _BoomFromInsideLLMCall("primary unavailable")
-        deadline_error = RunBudgetExceeded("Run budget deadline exceeded")
-        primary = SimpleNamespace(run=AsyncMock(side_effect=primary_error))
-        fallback = SimpleNamespace(run=AsyncMock(side_effect=deadline_error))
-
-        with (
-            patch.object(providers, "litellm", primary, create=True),
-            patch.object(run_module.frappe, "get_module", return_value=fallback),
-            patch.object(run_module.frappe, "log_error"),
-        ):
-            with self.assertRaises(RunBudgetExceeded) as result:
-                await RunProvider.run(MagicMock(), "prompt", "MyProvider", "some-model")
-
-        self.assertIs(result.exception, deadline_error)
+        fake_litellm_module = MagicMock()
+        fake_litellm_module.run = raising_litellm_run
+        with _litellm_module(fake_litellm_module), \
+             patch.object(run_module.frappe, "log_error", MagicMock()), \
+             patch.object(run_module.frappe, "get_module", MagicMock()) as get_module_mock:
+            with self.assertRaises(ProviderError) as ctx:
+                await RunProvider.run(MagicMock(), "prompt", "Google", "gemini-x", context=None)
+        self.assertEqual(ctx.exception.kind, "quota_exceeded")
+        get_module_mock.assert_not_called()
 
     async def test_successful_litellm_call_never_touches_fallback(self):
-        primary = SimpleNamespace(run=AsyncMock(return_value=SimpleNamespace(final_output="ok")))
+        """Sanity check: the happy path is unaffected by the fix."""
 
-        with (
-            patch.object(providers, "litellm", primary, create=True),
-            patch.object(run_module.frappe, "get_module") as get_module,
-        ):
-            result = await RunProvider.run(MagicMock(), "prompt", "MyProvider", "some-model")
+        async def ok_litellm_run(agent, prompt, provider, model, context=None):
+            return MagicMock(final_output="ok")
+
+        fake_litellm_module = MagicMock()
+        fake_litellm_module.run = ok_litellm_run
+
+        with _litellm_module(fake_litellm_module), \
+             patch.object(run_module.frappe, "get_module", MagicMock()) as get_module_mock:
+
+            agent = MagicMock()
+            result = await RunProvider.run(agent, "prompt", "MyProvider", "some-model", context=None)
 
         self.assertEqual(result.final_output, "ok")
         self.assertEqual(result.provider_path, "litellm")
-        get_module.assert_not_called()
+        get_module_mock.assert_not_called()
 
 
 class TestRunStreamPatternDocumented(unittest.TestCase):

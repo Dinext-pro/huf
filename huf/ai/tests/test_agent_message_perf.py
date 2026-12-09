@@ -12,7 +12,8 @@ import time
 import frappe
 from frappe.tests import IntegrationTestCase
 
-from huf.ai.tests.factories import make_agent
+from huf.testing.factories import make_agent
+
 
 
 class TestAgentMessagePerf(IntegrationTestCase):

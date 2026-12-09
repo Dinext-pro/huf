@@ -6,7 +6,6 @@ from unittest.mock import patch
 import frappe
 from frappe.tests import IntegrationTestCase
 
-from huf.ai import tool_registry
 from huf.ai.capability_discovery.actions import (
     _iter_app_api_module_paths,
     _iter_module_function_paths,
@@ -47,10 +46,11 @@ class TestCapabilityActions(IntegrationTestCase):
             "params": json.dumps({"type": "object", "properties": {}}),
         }
         fields.update(overrides)
-        declared = {fields["provider_app"]: [{"function_path": fields["function_path"]}]}
-        with (
-            patch.object(tool_registry, "_hook_function_paths_cache", None),
-            patch.object(tool_registry, "get_tools_by_app", return_value=declared),
+        # App Provided rows are only accepted for paths a huf_tools hook declares; the
+        # fixture path is synthetic, so declare it for the duration of the insert.
+        with patch(
+            "huf.huf.doctype.agent_tool_function.agent_tool_function.get_hook_declared_function_paths",
+            return_value={fields["function_path"]},
         ):
             doc = frappe.get_doc(fields).insert(ignore_permissions=True)
         self._tool_names.append(doc.name)
@@ -176,7 +176,7 @@ class TestZeroConfigDiscovery(IntegrationTestCase):
         # to prove huf.ai.capability_discovery.api.search_app_actions has NO huf_tools declaration
         # (i.e. declared_actions_for_app / huf_tools scanning alone would never surface it),
         # so its presence below proves the new zero-config discovery path is doing real work.
-        from huf.ai.tool_registry import _normalize_hook_tools
+        from huf.ai.tools.registry import _normalize_hook_tools
 
         declared_paths = set()
         for hook_entry in frappe.get_hooks("huf_tools", app_name=REAL_APP) or []:
