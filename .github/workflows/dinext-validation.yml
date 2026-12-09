@@ -31,3 +31,7 @@ jobs:
       support_ref: main
       mode: repository
       frontend_tests: false
+  acceptance:
+    name: Huf acceptance
+    if: github.event_name == 'workflow_dispatch'
+    uses: ./.github/workflows/dinext-acceptance.yml
