@@ -98,6 +98,8 @@ frappe.init(site="localhost")
 frappe.connect()
 try:
     owner = frappe.db.get_value("DocType", "Agent Flow Run", "module")
+    if not callable(frappe.get_attr("huf.ai.channels.outbound.outbox.retry_due")):
+        raise SystemExit("Huf outbound retry is unavailable.")
     if owner != "Huf" or not frappe.db.table_exists("Agent Flow Run"):
         raise SystemExit("Migrated site is missing Huf's Agent Flow Run schema.")
 finally:
