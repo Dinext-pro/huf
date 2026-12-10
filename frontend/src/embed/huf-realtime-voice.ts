@@ -1,9 +1,10 @@
 import { createElement, useEffect, useLayoutEffect } from 'react';
 import { flushSync } from 'react-dom';
 import { createRoot } from 'react-dom/client';
-import { useVoiceCall, type UseVoiceCallResult, type VoiceSessionActions } from '@/hooks/useVoiceCall';
+import { useVoiceCall, type UseVoiceCallResult } from '@/hooks/useVoiceCall';
+import type { VoiceSessionActions } from '@/hooks/voice/sessionActions';
 
-export type { VoiceStartSessionResult } from '@/hooks/useVoiceCall';
+export type { VoiceStartSessionResult } from '@/hooks/voice/sessionActions';
 
 export const supportsSessionActions = true;
 
