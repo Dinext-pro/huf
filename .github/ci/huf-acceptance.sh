@@ -26,7 +26,7 @@ unset CYPRESS_RECORD_KEY DINEXT_RAVEN_CORPORATE_CHAT_ONLY
 readonly FRAPPE_SHA=de9b663eb808e8ffbe7d38a0a3233a45745831a6
 readonly ERPNEXT_SHA=548e80297397ba5d3ca4fb111a923fe784a37f4e
 readonly RAVEN_SHA=3de9620f9ca55c2b5a16a86a7b011cecaf34d543
-readonly ADAPTER_SHA=3ce268ed2a38ebc2dfbe87509668bec6de89cca3
+readonly ADAPTER_SHA=b1ef35480ea7c2c972737312f3355decdf5fe028
 readonly SITE=localhost
 readonly BASE_URL=http://localhost:8000
 
@@ -144,7 +144,10 @@ cleanup() {
     for pid in "${pids[@]}"; do
         kill -- "-$pid" 2>/dev/null || true
     done
-    wait || true
+    # The log tee exits when this script closes its output.
+    for pid in "${pids[@]}"; do
+        wait "$pid" 2>/dev/null || true
+    done
 }
 trap cleanup EXIT
 start() {
