@@ -16,27 +16,16 @@ import frappe
 from frappe.tests import IntegrationTestCase
 
 from huf.ai.permissions_api import invite_user, update_user_role
-from huf.ai.tests.factories import make_user
+from huf.testing.factories import make_user
 
 
 class TestPermissionsAPISelfTargetingAndCapabilities(IntegrationTestCase):
 	def setUp(self):
 		frappe.set_user("Administrator")
-		self._cleanup_users = []
-		self._cleanup_huf_user_roles = []
-		self._cleanup_huf_roles = []
-
-	def tearDown(self):
-		frappe.set_user("Administrator")
-		for user in self._cleanup_huf_user_roles:
-			frappe.db.delete("Huf User Role", {"user": user})
-		for user in self._cleanup_users:
-			if frappe.db.exists("User", user):
-				frappe.delete_doc("User", user, ignore_permissions=True, force=True)
-		for huf_role in self._cleanup_huf_roles:
-			if frappe.db.exists("Huf Role", huf_role):
-				frappe.delete_doc("Huf Role", huf_role, ignore_permissions=True, force=True)
-		frappe.db.commit()
+		# The permission APIs are part of Frappe's request transaction.
+		# Roll back the fixtures to release locks without running User deletion hooks.
+		self.addCleanup(frappe.set_user, "Administrator")
+		self.addCleanup(frappe.db.rollback)
 
 	# ------------------------------------------------------------------
 	# Helpers
@@ -72,7 +61,6 @@ class TestPermissionsAPISelfTargetingAndCapabilities(IntegrationTestCase):
 				}
 			)
 			doc.insert(ignore_permissions=True)
-		self._cleanup_huf_user_roles.append(user)
 		return doc
 
 	def _make_huf_role(self, capabilities, role_name=None, frappe_role="Huf User"):
@@ -97,7 +85,6 @@ class TestPermissionsAPISelfTargetingAndCapabilities(IntegrationTestCase):
 			}
 		)
 		role.insert(ignore_permissions=True)
-		self._cleanup_huf_roles.append(role.name)
 		return role.name
 
 	# Deliberately a proper subset of "Huf Admin"'s capabilities (omits
@@ -125,6 +112,7 @@ class TestPermissionsAPISelfTargetingAndCapabilities(IntegrationTestCase):
 		"flows.use",
 		"flows.create",
 		"flows.manage",
+		"flows.publish_sensitive",
 		"data.tables.manage",
 		"data.records.create",
 		"data.records.view_all",
@@ -149,7 +137,6 @@ class TestPermissionsAPISelfTargetingAndCapabilities(IntegrationTestCase):
 		role grants.
 		"""
 		user_doc = make_user(roles=tuple(extra_frappe_roles))
-		self._cleanup_users.append(user_doc.name)
 
 		if "System Manager" in extra_frappe_roles:
 			# get_user_capabilities() short-circuits System Manager to every
@@ -215,7 +202,6 @@ class TestPermissionsAPISelfTargetingAndCapabilities(IntegrationTestCase):
 		# everything" caller, matching how Huf Admin itself maps to the
 		# System Manager Frappe role in the real seed data.
 		admin_user = make_user(roles=("System Manager",))
-		self._cleanup_users.append(admin_user.name)
 		self._make_huf_user_role(admin_user.name, "Huf Admin")
 
 		target_user = self._make_capability_limited_manager()
@@ -263,11 +249,9 @@ class TestPermissionsAPISelfTargetingAndCapabilities(IntegrationTestCase):
 		# See test_update_user_role_succeeds_with_sufficient_capabilities:
 		# "System Manager" is the genuine "holds every capability" caller.
 		admin_user = make_user(roles=("System Manager",))
-		self._cleanup_users.append(admin_user.name)
 		self._make_huf_user_role(admin_user.name, "Huf Admin")
 
 		new_email = f"huf-invite-test-{frappe.generate_hash(length=8)}@example.com"
-		self._cleanup_users.append(new_email)
 
 		frappe.set_user(admin_user.name)
 		try:
@@ -277,4 +261,3 @@ class TestPermissionsAPISelfTargetingAndCapabilities(IntegrationTestCase):
 			frappe.set_user("Administrator")
 
 		self.assertTrue(frappe.db.exists("User", new_email))
-		self._cleanup_huf_user_roles.append(new_email)

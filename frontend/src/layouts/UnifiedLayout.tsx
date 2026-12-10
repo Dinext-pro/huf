@@ -1,7 +1,7 @@
 import { ReactNode, createContext, useContext, useMemo, useState } from 'react';
 import { Outlet, useLocation } from 'react-router-dom';
 import { AppSidebar } from '../components/app-sidebar';
-import { UnifiedHeader, AncestryCrumb } from './UnifiedHeader';
+import { UnifiedHeader, AncestryCrumb, HeaderApprovals } from './UnifiedHeader';
 import {
   SidebarProvider,
   SidebarInset,
@@ -10,6 +10,7 @@ import {
 import { Separator } from '../components/ui/separator';
 import { ShortcutsHelpProvider } from '../components/shortcuts/ShortcutsHelpContext';
 import { cn } from '../lib/utils';
+import { NAV_COLLAPSE_AT } from '../lib/ui/responsive';
 
 export interface BreadcrumbItem {
   label: string;
@@ -61,6 +62,9 @@ interface UnifiedLayoutProps {
 interface PageChromeContextValue {
   railToggle: ReactNode;
   ancestryCrumb: ReactNode;
+  approvals: ReactNode;
+  /** The route's `headerActions`: the head bar shows them when the page passes no `actions` of its own. */
+  headerActions: ReactNode;
   setFramed: (framed: boolean) => void;
 }
 
@@ -91,13 +95,13 @@ export function UnifiedLayout({ children, hideHeader, hideRail, headerActions, b
   );
 
   const chromeValue = useMemo<PageChromeContextValue>(
-    () => ({ railToggle, ancestryCrumb, setFramed }),
-    [railToggle, ancestryCrumb],
+    () => ({ railToggle, ancestryCrumb, approvals: <HeaderApprovals />, headerActions, setFramed }),
+    [railToggle, ancestryCrumb, headerActions],
   );
 
   return (
     <ShortcutsHelpProvider>
-      <SidebarProvider defaultOpen={defaultOpen}>
+      <SidebarProvider defaultOpen={defaultOpen} collapseBelow={NAV_COLLAPSE_AT}>
         {!hideRail && <AppSidebar />}
         <SidebarInset className="h-svh max-h-svh overflow-hidden">
           {!hideHeader && !framed && (
@@ -105,7 +109,7 @@ export function UnifiedLayout({ children, hideHeader, hideRail, headerActions, b
               className={cn(
                 'flex shrink-0 items-center gap-2 transition-[width,height] ease-linear border-b border-line bg-panel',
                 compact
-                  ? 'h-[46px] group-has-[[data-collapsible=icon]]/sidebar-wrapper:h-[46px]'
+                  ? 'min-h-[46px] md:h-[46px] md:group-has-[[data-collapsible=icon]]/sidebar-wrapper:h-[46px]'
                   : 'h-[60px] group-has-[[data-collapsible=icon]]/sidebar-wrapper:h-[60px]',
               )}
             >
@@ -117,6 +121,7 @@ export function UnifiedLayout({ children, hideHeader, hideRail, headerActions, b
                   breadcrumbs={breadcrumbs}
                   leftContent={leftContent}
                   showCurrentCrumb={showCurrentCrumb}
+                  stackOnPhone={compact}
                 />
               </div>
             </header>

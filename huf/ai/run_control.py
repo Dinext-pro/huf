@@ -127,11 +127,14 @@ def cancel_agent_run(run_id: str):
 		return {"run_id": run_id, "status": "Failed", "cancel_requested": True}
 	if row.status in ("Success", "Failed"):
 		return {"run_id": run_id, "status": row.status, "cancel_requested": False}
+	from huf.ai.orchestration.cancel import cancel_orchestration_for_run
+	if cancel_orchestration_for_run(run_id):
+		return {"run_id": run_id, "status": "Failed", "cancel_requested": True}
 	if row.status == "Queued":
 		# Not started yet: nothing polls the marker, so fail it now (guarded: only if still Queued).
 		# If the drainer just started it the guarded UPDATE changes nothing; fall to the marker path.
 		try:
-			from huf.ai.agent_integration import _guarded_fail_queued_run
+			from huf.ai.agent.integration import _guarded_fail_queued_run
 
 			if _guarded_fail_queued_run(run_id, CANCELLED_BY_USER):
 				# Also leave the marker so a pickup that already passed its pre-check still sees Stop.
@@ -166,7 +169,7 @@ def cancel_agent_run(run_id: str):
 		# A run created moments ago may simply not have started polling yet: marker only, the
 		# stream (or the sweeps) finalize it.
 		try:
-			from huf.ai.agent_integration import _guarded_fail_started_run
+			from huf.ai.agent.integration import _guarded_fail_started_run
 
 			if _guarded_fail_started_run(run_id, CANCELLED_BY_USER):
 				finalized = True
@@ -277,13 +280,15 @@ class keep_run_alive:
 		return False
 
 
-async def iter_with_cancel_poll(stream, run_id, slice_s: float = CANCEL_POLL_SLICE_S, cancelled=None):
+async def iter_with_cancel_poll(stream, run_id, slice_s: float = CANCEL_POLL_SLICE_S, cancelled=None, *, budget=None):
 	"""Iterate ``stream``, polling the cancel marker every ``slice_s`` seconds while a chunk is pending.
 
 	Yields each chunk, or the ``CANCELLED`` sentinel (and stops) once the run is cancelled, so a provider
 	call that is silent (thinking, stalled) is interrupted without waiting for its next chunk. The pending
-	``__anext__`` is kept in a task across slices (never cancelled by a timeout) and cancelled on exit.
+	``__anext__`` task stays active between slices. A cancellation or an expired budget closes it.
 	"""
+	from huf.ai.run_budget import reset_current_budget, set_current_budget
+
 	check = cancelled or is_run_cancelled
 	it = stream.__aiter__()
 	pending = None
@@ -297,13 +302,27 @@ async def iter_with_cancel_poll(stream, run_id, slice_s: float = CANCEL_POLL_SLI
 				if check(run_id):
 					yield CANCELLED
 					return
-				pending = asyncio.ensure_future(it.__anext__())
-			done, _pending = await asyncio.wait({pending}, timeout=slice_s)
+				if budget is None:
+					pending = asyncio.ensure_future(it.__anext__())
+				else:
+					budget.check_deadline()
+					# Transfer the budget to the task without carrying a token across a yield.
+					token = set_current_budget(budget)
+					try:
+						pending = asyncio.ensure_future(it.__anext__())
+					finally:
+						reset_current_budget(token)
+			wait_seconds = slice_s if budget is None else max(0, min(slice_s, budget.remaining_seconds()))
+			done, _pending = await asyncio.wait({pending}, timeout=wait_seconds)
 			if not done:
 				if check(run_id):
 					yield CANCELLED
 					return
+				if budget is not None:
+					budget.check_deadline()
 				continue
+			if budget is not None:
+				budget.check_deadline()
 			task, pending = pending, None
 			try:
 				chunk = task.result()
@@ -391,7 +410,7 @@ def _conversation_lock_live(conversation) -> bool:
 	if not conversation:
 		return False
 	try:
-		from huf.ai.agent_integration import _conversation_lock_key
+		from huf.ai.agent.integration import _conversation_lock_key
 
 		ttl = _cache().ttl(_conversation_lock_key(conversation))
 		return bool(ttl and ttl > 0)

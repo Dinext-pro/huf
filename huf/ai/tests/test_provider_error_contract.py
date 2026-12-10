@@ -20,8 +20,10 @@ Run with: bench --site <site> run-tests --app huf --module huf.ai.tests.test_pro
 import os
 import unittest
 import asyncio
+from contextlib import ExitStack
+from datetime import datetime, timedelta
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from frappe.tests import IntegrationTestCase
 
@@ -36,6 +38,8 @@ from huf.ai.providers.litellm import (
     _setup_api_key,
     run,
 )
+from huf.ai.reasoning import ReasoningCapabilities
+from huf.ai.run_budget import RunBudget, RunBudgetExceeded
 
 
 class _FakeDoc:
@@ -75,7 +79,11 @@ def _run_patches(provider_doc, completion_mock):
         patch.object(litellm_module.litellm, "completion", completion_mock),
         patch("huf.ai.providers.litellm.frappe.get_doc", return_value=provider_doc),
         patch("huf.ai.providers.litellm.frappe.log_error"),
+        patch("huf.ai.providers.litellm.frappe.cache", return_value=Mock(get_value=Mock(return_value=None))),
         patch("huf.ai.local_runtime.build_local_overrides", return_value={}),
+        patch.object(litellm_module, "detect_model_capabilities", return_value=ReasoningCapabilities(
+            supports_reasoning=False, supports_thinking_blocks=False,
+        )),
     ]
 
 
@@ -102,6 +110,48 @@ class TestProviderFailureContract(IntegrationTestCase):
         self.assertIn("gpt-oss:20b", str(ctx.exception))
         # "connection refused" is transient: 1 initial call + 2 retries.
         self.assertEqual(completion_mock.call_count, 3)
+
+    def test_expired_budget_stops_before_provider_completion(self):
+        completion = Mock(side_effect=AssertionError("deadline should prevent completion"))
+        expired_budget = Mock()
+        expired_budget.check_deadline.side_effect = RunBudgetExceeded("Run budget deadline exceeded")
+
+        with ExitStack() as stack:
+            for patcher in _run_patches(_make_provider_doc(), completion):
+                stack.enter_context(patcher)
+            stack.enter_context(
+                patch.object(litellm_module, "get_current_budget", return_value=expired_budget)
+            )
+            with self.assertRaises(RunBudgetExceeded):
+                asyncio.run(run(_make_agent(), "hello", "Ollama", "gpt-oss:20b", context={}))
+
+        completion.assert_not_called()
+
+    def test_late_completion_is_rejected_and_respects_remaining_transport_time(self):
+        start = datetime(2026, 1, 1)
+        deadline = start + timedelta(seconds=10)
+        budget = RunBudget(deadline, 10, 0, [], 0)
+
+        def complete_after_deadline(**kwargs):
+            clock.now.return_value = deadline + timedelta(seconds=1)
+            return SimpleNamespace(
+                choices=[SimpleNamespace(message=SimpleNamespace(content="late reply"))],
+                usage=SimpleNamespace(prompt_tokens=1, completion_tokens=1),
+            )
+
+        completion = Mock(side_effect=complete_after_deadline)
+        with ExitStack() as stack:
+            for patcher in _run_patches(_make_provider_doc(timeout_seconds=300), completion):
+                stack.enter_context(patcher)
+            clock = stack.enter_context(patch("huf.ai.run_budget.datetime", wraps=datetime))
+            clock.now.return_value = start
+            stack.enter_context(patch.object(litellm_module, "get_current_budget", return_value=budget))
+            stack.enter_context(patch.object(litellm_module, "calculate_cost", return_value=(0, "test")))
+            with self.assertRaises(RunBudgetExceeded):
+                asyncio.run(run(_make_agent(), "hello", "Ollama", "gpt-oss:20b", context={}))
+
+        completion.assert_called_once()
+        self.assertEqual(completion.call_args.kwargs["timeout"], 10)
 
     def test_empty_response_retries_once_then_raises(self):
         from unittest.mock import MagicMock
@@ -291,7 +341,7 @@ class TestProviderErrorSanitization(IntegrationTestCase):
         )
         self.assertEqual(
             message,
-            "The selected model is no longer available from this provider. Choose a different model and try again.",
+            "The model 'gemini-2.5-flash' was not found at the provider: check the model name on the agent.",
         )
 
     def test_generic_provider_message_hides_litellm_branding(self):

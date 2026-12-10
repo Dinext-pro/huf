@@ -1,15 +1,77 @@
 """Run budget primitives for deadline, depth, and spend cap enforcement."""
 
+from contextvars import ContextVar, Token
 from datetime import datetime, timedelta
 import frappe
 from frappe.utils import get_datetime, cint, flt
 from huf.ai.cost_calculator import get_model_pricing, _calculate_from_custom_pricing
 
 
+_CURRENT_BUDGET = ContextVar("huf_current_budget", default=None)
+
+
 class RunBudgetExceeded(frappe.ValidationError):
     """Raised when a run or its chain exceeds the configured deadline,
     recursion depth, or spend cap."""
     pass
+
+
+AI_DISABLED = "ai_disabled"
+FEATURE_MAP_HOOK = "huf_ai_feature_map"
+
+
+class AIDisabled(RunBudgetExceeded):
+    """Raised when the AI kill switch is off for the site or for the agent's feature.
+    The message is the reason code ``ai_disabled``."""
+    pass
+
+
+def _site_switch_off() -> bool:
+    """Site config ``huf_ai_disabled``; with no site bound there is no config, so nothing is off."""
+    conf = getattr(frappe.local, "conf", None)
+    return bool(conf and cint(conf.get("huf_ai_disabled")))
+
+
+def ai_policy(agent: str | None = None) -> dict:
+    """The kill switch and spend cap that apply to ``agent``: ``{"enabled": bool, "spend_cap_usd": float}``.
+
+    Site switch: site config ``huf_ai_disabled``. Apps declare providers in ``hooks.py``::
+
+        huf_ai_feature_map = ["my_app.ai.feature_policy"]
+
+    A provider is called with ``agent=<Agent name or None>`` and returns None when the agent is not
+    one of its features, else a dict with optional ``enabled`` (False switches the feature off) and
+    ``spend_cap_usd`` (its programme's cap; 0 or missing = none). Any provider can switch off; the
+    lowest cap wins. A provider that fails counts as off (a kill switch must not fail open).
+    """
+    if _site_switch_off():
+        return {"enabled": False, "spend_cap_usd": 0.0}
+    enabled, caps = True, []
+    for path in frappe.get_hooks(FEATURE_MAP_HOOK) or []:
+        try:
+            policy = frappe.get_attr(path)(agent=agent)
+            if not policy:
+                continue
+            if not policy.get("enabled", True):
+                enabled = False
+            caps.append(flt(policy.get("spend_cap_usd")))
+        except Exception:  # noqa: BLE001
+            frappe.logger("huf").error(f"{FEATURE_MAP_HOOK}: provider {path} failed", exc_info=True)
+            enabled = False
+    return {"enabled": enabled, "spend_cap_usd": min((c for c in caps if c > 0), default=0.0)}
+
+
+def assert_ai_enabled(agent: str | None = None) -> dict:
+    """Return the policy for ``agent``, or raise :class:`AIDisabled` when AI is switched off."""
+    policy = ai_policy(agent)
+    if not policy["enabled"]:
+        frappe.throw(AI_DISABLED, AIDisabled)
+    return policy
+
+
+def _lowest_cap(*caps: float) -> float:
+    """The tightest of the caps that are set; 0 (unlimited) when none is."""
+    return min((c for c in caps if c > 0), default=0)
 
 
 class RunBudget:
@@ -23,13 +85,22 @@ class RunBudget:
         self.ancestry = ancestry  # list of parent run IDs
         self.spend_cap_usd = spend_cap_usd  # cumulative cap for the chain
         self.spend_so_far_usd = 0.0  # updated as runs complete
+        self.ai_disabled = False  # kill switch state of a rebuilt (queued) run
+
+    def remaining_seconds(self) -> float:
+        return (self.deadline_at - datetime.now()).total_seconds()
 
     def is_deadline_exceeded(self) -> bool:
         """Check if wall-clock deadline has passed."""
-        return datetime.now() > self.deadline_at
+        return self.remaining_seconds() <= 0
 
     def check_deadline(self):
-        """Raise if deadline exceeded."""
+        """Raise if AI was switched off for this run, or if the deadline is exceeded.
+
+        The site switch is read live, so it also stops runs that started before it was turned off.
+        """
+        if self.ai_disabled or _site_switch_off():
+            frappe.throw(AI_DISABLED, AIDisabled)
         if self.is_deadline_exceeded():
             frappe.throw("Run budget deadline exceeded",
                        RunBudgetExceeded)
@@ -57,11 +128,12 @@ class RunBudget:
 
         ``parent_run_id`` names a row in the ``Agent Run`` doctype (the field
         on Agent Run itself is ``parent_run``, not ``parent_run_id`` —
-        `huf/ai/agent_integration.py:1257`). Ancestry/depth are read from the
+        `huf/ai/agent/integration.py:1257`). Ancestry/depth are read from the
         ``budget_depth``/``budget_ancestry`` fields that ST-09.8 adds to
         Agent Run, not from fields named ``depth``/``ancestry`` (Agent Run
         has neither today).
         """
+        policy = assert_ai_enabled(getattr(agent_doc, "name", None))
         if deadline_secs is None:
             deadline_secs = cint(frappe.db.get_single_value("Agent Settings",
                                             "deadline_seconds")) or 900
@@ -73,6 +145,7 @@ class RunBudget:
         # "unlimited" into a hard cap (reviewer item 12).
         spend_cap = frappe.db.get_single_value("Agent Settings", "spend_cap_usd")
         spend_cap = flt(spend_cap) if spend_cap is not None else 0
+        spend_cap = _lowest_cap(spend_cap, policy["spend_cap_usd"])
 
         ancestry = []
         current_depth = 0
@@ -90,6 +163,15 @@ class RunBudget:
             ancestry=ancestry,
             spend_cap_usd=spend_cap
         )
+
+    def as_run_fields(self) -> dict:
+        """Serialize the budget fields persisted on Agent Run."""
+        return {
+            "budget_deadline_at": self.deadline_at,
+            "budget_depth": self.current_depth,
+            "budget_ancestry": frappe.as_json(self.ancestry),
+            "budget_spend_usd": self.spend_so_far_usd,
+        }
 
     @staticmethod
     def from_run_doc(run_doc) -> "RunBudget":
@@ -114,6 +196,8 @@ class RunBudget:
         # Fetch settings for spend cap
         spend_cap = frappe.db.get_single_value("Agent Settings", "spend_cap_usd")
         spend_cap = flt(spend_cap) if spend_cap is not None else 0
+        policy = ai_policy(run_doc.get("agent"))
+        spend_cap = _lowest_cap(spend_cap, policy["spend_cap_usd"])
 
         budget = RunBudget(
             deadline_at=deadline_at,
@@ -123,6 +207,9 @@ class RunBudget:
             spend_cap_usd=spend_cap
         )
         budget.spend_so_far_usd = run_doc.get("budget_spend_usd") or 0.0
+        # Not raised here: the queued worker rebuilds the budget before it owns the run. The
+        # check_deadline() ahead of every provider call raises, so the run is failed normally.
+        budget.ai_disabled = not policy["enabled"]
         return budget
 
 
@@ -133,14 +220,7 @@ def get_current_budget() -> RunBudget:
     Callers that cross a process boundary must rebuild the budget from the
     persisted fields on the Agent Run document using RunBudget.from_run_doc().
     """
-    # Import here to avoid circular import at module load time
-    import contextvars
-
-    # Define the context var at module level
-    if not hasattr(get_current_budget, '_context_var'):
-        get_current_budget._context_var = contextvars.ContextVar('huf_current_budget', default=None)
-
-    budget = get_current_budget._context_var.get()
+    budget = _CURRENT_BUDGET.get()
     if budget is None:
         # Return a default budget (depth 0, unlimited deadline/spend)
         budget = RunBudget(
@@ -153,17 +233,21 @@ def get_current_budget() -> RunBudget:
     return budget
 
 
-def set_current_budget(budget: RunBudget):
-    """Set the current run's budget in the context var.
+def peek_current_budget() -> RunBudget | None:
+    """Return the current context budget without constructing a default."""
+    return _CURRENT_BUDGET.get()
 
-    This is for in-process caching only within a single call stack.
-    """
-    import contextvars
 
-    if not hasattr(get_current_budget, '_context_var'):
-        get_current_budget._context_var = contextvars.ContextVar('huf_current_budget', default=None)
+def set_current_budget(budget: RunBudget | None) -> Token:
+    """Set the budget for this execution and return its previous-state token."""
+    return _CURRENT_BUDGET.set(budget)
 
-    get_current_budget._context_var.set(budget)
+
+
+
+def reset_current_budget(token: Token) -> None:
+    """Restore the caller's budget when this run finishes."""
+    _CURRENT_BUDGET.reset(token)
 
 
 def estimate_run_cost(agent_doc, model: str = None, provider: str = None) -> float:
