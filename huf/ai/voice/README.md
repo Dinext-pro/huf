@@ -98,3 +98,23 @@ id is ever handed to `_mint_session`.
   does it honestly); a client that gets it wrong or omits it just gets a fresh conversation instead
   of continuity, not an error, and not a security issue (see the section above for why).
 - No engine currently reads Agent memory into context (`memory: False` on both).
+
+## Authenticated browser embed
+
+Import the runtime from the same site after the user chooses to start a call.
+It uses the current Frappe session and the agent's configured voice engine.
+
+```js
+const { createHufVoiceCall } = await import('/assets/huf/embed/huf-realtime-voice.js');
+const voice = createHufVoiceCall({ agentName, conversationId, onChange });
+await voice.start();
+```
+
+Pass the Huf agent name and an optional Huf conversation ID. The factory is
+synchronous. `start()` and `stop()` return promises, `mute()` and `unmute()`
+update the microphone state, and `dispose()` releases the call when its host
+leaves the conversation.
+
+'onChange' receives 'status', 'error', 'isMuted', and 'transcript'. The status
+values are 'idle', 'connecting', 'live', 'error', and 'ended'. Each transcript
+turn has an 'id', 'role' ('user' or 'agent'), 'text', and 'final' flag.
