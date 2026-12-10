@@ -76,9 +76,11 @@ describe('embed flow route', () => {
 
   it('reports the loaded flow', async () => {
     await open();
-    expect(postMessage.mock.calls).toEqual([
-      [{ ns: 'huf.flow.embed', v: 1, type: 'guest.loaded', payload: { flow_id: 'f1', version: 3, status: 'Draft', can_write: true } }, HOST],
-    ]);
+    await waitFor(() => {
+      expect(postMessage.mock.calls).toEqual([
+        [{ ns: 'huf.flow.embed', v: 1, type: 'guest.loaded', payload: { flow_id: 'f1', version: 3, status: 'Draft', can_write: true } }, HOST],
+      ]);
+    });
   });
 
   it.each([
