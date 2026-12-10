@@ -15,6 +15,7 @@ import json
 import frappe
 
 from huf.ai.api_support import require_permission
+from huf.ai.conversation_access import check_conversation_access
 from huf.ai.tool_confirmation.hashing import (  # noqa: F401 (re-exported)
 	_hmac_key,
 	args_hash,
@@ -297,9 +298,19 @@ def get_pending(conversation=None):
 	require_permission(frappe.session.user != "Guest", "Login required")
 	filters = {"user": frappe.session.user, "state": "pending", "expires_at": (">", now_datetime())}
 	if conversation:
+		check_conversation_access(conversation)
 		filters["conversation"] = conversation
 	names = frappe.get_all(DOCTYPE, filters=filters, pluck="name", order_by="creation asc")
-	return {"confirmations": [_serialize(frappe.get_doc(DOCTYPE, n)) for n in names]}
+	confirmations = []
+	for name in names:
+		doc = frappe.get_doc(DOCTYPE, name)
+		if not conversation:
+			try:
+				check_conversation_access(doc.conversation)
+			except frappe.PermissionError:
+				continue
+		confirmations.append(_serialize(doc))
+	return {"confirmations": confirmations}
 
 
 @frappe.whitelist(methods=["POST"])
@@ -313,6 +324,7 @@ def decide(id, approve):
 	doc = frappe.get_doc(DOCTYPE, id, for_update=True)
 	if doc.user != user:
 		raise Forbidden("only the requesting user may decide")
+	check_conversation_access(doc.conversation)
 	if doc.state != "pending":
 		if doc.state == "expired":
 			raise Expired(id)
@@ -377,6 +389,7 @@ def run_approved(id, user):
 		result = None
 		ran = False
 		try:
+			check_conversation_access(doc.conversation, operation="approved_tool")
 			args = json.loads(doc.raw_args or "{}")
 			if not verify_args_hash(args, doc.args_hash):
 				raise ArgsChanged(id)
