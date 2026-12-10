@@ -115,6 +115,11 @@ synchronous. `start()` and `stop()` return promises, `mute()` and `unmute()`
 update the microphone state, and `dispose()` releases the call when its host
 leaves the conversation.
 
+A host that owns the conversation can supply `startSession(agentName, conversationId)`
+and `endSession(agentName, sessionId)` to recheck access through its API. The
+start callback returns the unwrapped session response, including its `engine`.
+Check the export `supportsSessionActions` before enabling those callbacks.
+
 'onChange' receives 'status', 'error', 'isMuted', and 'transcript'. The status
 values are 'idle', 'connecting', 'live', 'error', and 'ended'. Each transcript
 turn has an 'id', 'role' ('user' or 'agent'), 'text', and 'final' flag.

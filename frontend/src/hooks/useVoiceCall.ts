@@ -42,7 +42,24 @@ interface LitellmRealtimeStartSessionResult {
   conversation_id?: string;
 }
 
-type StartSessionResult = ElevenLabsStartSessionResult | LitellmRealtimeStartSessionResult;
+export type VoiceStartSessionResult = ElevenLabsStartSessionResult | LitellmRealtimeStartSessionResult;
+
+export interface VoiceSessionActions {
+  startSession?: (agentName: string, conversationId?: string) => Promise<VoiceStartSessionResult>;
+  endSession?: (agentName: string, sessionId: string) => Promise<void>;
+}
+
+async function startHufSession(agentName: string, conversationId?: string): Promise<VoiceStartSessionResult> {
+  const response = await call.post('huf.ai.voice.api.start_session', {
+    agent: agentName,
+    conversation_id: conversationId,
+  });
+  return (response?.message ?? response) as VoiceStartSessionResult;
+}
+
+async function endHufSession(agentName: string, sessionId: string): Promise<void> {
+  await call.post('huf.ai.voice.api.end_session', { agent: agentName, session_id: sessionId });
+}
 
 // PCM16 mono @ 16kHz is ElevenLabs' documented default input format for the
 // browser Conversational AI WebSocket path. If a deployment overrides the
@@ -128,6 +145,7 @@ function base64FromArrayBuffer(buffer: ArrayBuffer): string {
 export function useVoiceCall(
   agentName: string,
   conversationId: string | undefined,
+  { startSession = startHufSession, endSession = endHufSession }: VoiceSessionActions = {},
 ): UseVoiceCallResult {
   const [status, setStatus] = useState<VoiceCallStatus>('idle');
   const [error, setError] = useState<string | null>(null);
@@ -279,17 +297,14 @@ export function useVoiceCall(
     [],
   );
 
-  const endSession = useCallback(async (sessionId: string | null) => {
+  const releaseSession = useCallback(async (sessionId: string | null) => {
     if (!sessionId) return;
     try {
-      await call.post('huf.ai.voice.api.end_session', {
-        agent: agentName,
-        session_id: sessionId,
-      });
+      await endSession(agentName, sessionId);
     } catch {
       // Local resources have already been released.
     }
-  }, [agentName]);
+  }, [agentName, endSession]);
 
   const releaseCall = useCallback(() => {
     currentCallRef.current?.abort();
@@ -298,8 +313,8 @@ export function useVoiceCall(
     sessionIdRef.current = null;
     closeSocket();
     teardownAudio();
-    return endSession(sessionId);
-  }, [closeSocket, endSession, teardownAudio]);
+    return releaseSession(sessionId);
+  }, [closeSocket, releaseSession, teardownAudio]);
 
   const stop = useCallback(async () => {
     const released = releaseCall();
@@ -327,20 +342,16 @@ export function useVoiceCall(
     setTranscript([]);
     streamingAgentTurnIdRef.current = null;
 
-    let result: StartSessionResult;
+    let result: VoiceStartSessionResult;
     try {
-      const response = await call.post('huf.ai.voice.api.start_session', {
-        agent: agentName,
-        conversation_id: conversationId,
-      });
-      result = (response?.message ?? response) as StartSessionResult;
+      result = await startSession(agentName, conversationId);
     } catch (err) {
       handleTransportError(connection, getFrappeErrorMessage(err) || 'Failed to start voice call');
       return;
     }
 
     if (connection.signal.aborted) {
-      if (result?.engine === 'litellm_realtime') await endSession(result.session_id);
+      if (result?.engine === 'litellm_realtime') await releaseSession(result.session_id);
       return;
     }
     if (result?.engine === 'litellm_realtime') sessionIdRef.current = result.session_id;
@@ -506,7 +517,10 @@ export function useVoiceCall(
     } catch {
       handleTransportError(connection, 'Failed to open voice call');
     }
-  }, [agentName, conversationId, endSession, handleTransportError, playIncomingPcm16, startMicCapture, upsertTranscriptTurn]);
+  }, [
+    agentName, conversationId, handleTransportError, playIncomingPcm16, releaseSession,
+    startMicCapture, startSession, upsertTranscriptTurn,
+  ]);
 
   const mute = useCallback(() => {
     isMutedRef.current = true;

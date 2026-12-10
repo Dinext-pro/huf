@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { act } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { createHufVoiceCall, type HufVoiceCall, type HufVoiceSnapshot } from './huf-realtime-voice';
+import { createHufVoiceCall, supportsSessionActions, type HufVoiceCall, type HufVoiceSnapshot } from './huf-realtime-voice';
 
 const post = vi.hoisted(() => vi.fn());
 vi.mock('@/lib/frappe-sdk', () => ({ call: { post } }));
@@ -76,6 +76,26 @@ afterEach(() => {
 });
 
 describe('the authenticated voice call embed', () => {
+  it('starts and ends through the supplied scope-checking actions', async () => {
+    expect(supportsSessionActions).toBe(true);
+    const startSession = vi.fn().mockResolvedValue(session.message);
+    const endSession = vi.fn().mockResolvedValue(undefined);
+    let client!: HufVoiceCall;
+    act(() => {
+      client = createHufVoiceCall({
+        agentName: 'Test Agent', conversationId: 'test-chat', onChange: vi.fn(), startSession, endSession,
+      });
+    });
+    mounted.push(client);
+
+    await act(async () => { await client.start(); });
+    expect(startSession).toHaveBeenCalledWith('Test Agent', 'test-chat');
+    expect(Socket.instances).toHaveLength(1);
+    await act(async () => { await client.stop(); });
+    expect(endSession).toHaveBeenCalledWith('Test Agent', 'test-session');
+    expect(post).not.toHaveBeenCalled();
+  });
+
   it('reports live transcripts and mute state and releases the private session on stop', async () => {
     const snapshots: HufVoiceSnapshot[] = [];
     const client = mount((snapshot) => snapshots.push(snapshot));

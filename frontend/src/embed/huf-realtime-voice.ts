@@ -1,11 +1,15 @@
 import { createElement, useEffect, useLayoutEffect } from 'react';
 import { flushSync } from 'react-dom';
 import { createRoot } from 'react-dom/client';
-import { useVoiceCall, type UseVoiceCallResult } from '@/hooks/useVoiceCall';
+import { useVoiceCall, type UseVoiceCallResult, type VoiceSessionActions } from '@/hooks/useVoiceCall';
+
+export type { VoiceStartSessionResult } from '@/hooks/useVoiceCall';
+
+export const supportsSessionActions = true;
 
 export type HufVoiceSnapshot = Pick<UseVoiceCallResult, 'status' | 'error' | 'isMuted' | 'transcript'>;
 
-export interface HufVoiceCallOptions {
+export interface HufVoiceCallOptions extends VoiceSessionActions {
   agentName: string;
   conversationId?: string;
   onChange: (snapshot: HufVoiceSnapshot) => void;
@@ -15,10 +19,10 @@ export type HufVoiceCall = Pick<UseVoiceCallResult, 'start' | 'stop' | 'mute' | 
   dispose: () => void;
 };
 
-function VoiceHost({ agentName, conversationId, onChange, bind }: HufVoiceCallOptions & {
+function VoiceHost({ agentName, conversationId, onChange, bind, startSession, endSession }: HufVoiceCallOptions & {
   bind: (call: UseVoiceCallResult) => void;
 }) {
-  const call = useVoiceCall(agentName, conversationId);
+  const call = useVoiceCall(agentName, conversationId, { startSession, endSession });
   const { status, error, isMuted, transcript } = call;
   useLayoutEffect(() => { bind(call); });
   useEffect(() => {
