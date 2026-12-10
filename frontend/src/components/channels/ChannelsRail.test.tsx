@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
-import { beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
-import { render, screen, fireEvent, act } from '@testing-library/react';
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { cleanup, render, screen, fireEvent, act } from '@testing-library/react';
 import { MemoryRouter, Route, Routes } from 'react-router-dom';
 
 const api = vi.hoisted(() => ({ getSetupStatus: vi.fn() }));
@@ -13,6 +13,7 @@ vi.mock('@/components/whatsapp/broadcast/BroadcastList', () => ({ BroadcastList:
 vi.mock('@/components/whatsapp/broadcast/BroadcastTab', () => ({ EmergencyStop: () => <div>emergency</div> }));
 
 vi.mock('./sections/SetupSection', () => ({ default: () => <div>setup page</div> }));
+vi.mock('./sections/HomeSection', () => ({ default: () => <div>home page</div> }));
 
 import { ChannelsRoutes } from './routes';
 
@@ -37,6 +38,8 @@ const open = (url: string) =>
   );
 
 describe('ChannelsRail', () => {
+  afterEach(cleanup);
+
   beforeEach(() => {
     localStorage.clear();
     list.listChannelGateways.mockResolvedValue({ ok: true, data: [] });
@@ -49,6 +52,7 @@ describe('ChannelsRail', () => {
 
   it('renders all items, greyed channels, and marks the active one', async () => {
     open('/channels/whatsapp/n/GW-1/templates');
+    await screen.findByRole('navigation', { name: 'Channels' }, { timeout: 5000 });
     for (const l of ['Home', 'Activity', 'Broadcasts', 'Templates', 'Automations', 'Connections', 'Numbers', 'Settings', 'Ask Hub', 'Back to Huf']) {
       expect(await screen.findByRole('link', { name: l })).toBeTruthy();
     }
