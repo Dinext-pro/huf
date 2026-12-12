@@ -550,7 +550,9 @@ def _gemini_voice(voice: str | None) -> str:
     return "Kore"
 
 
-def _gemini_tts_completion(model: str, text: str, voice: str, api_key: str) -> bytes:
+def _gemini_tts_completion(
+    model: str, text: str, voice: str, api_key: str, *, timeout: float | None = None,
+) -> bytes:
     """
     Gemini TTS via LiteLLM completion(modalities=["audio"], format pcm16 — the only
     format LiteLLM accepts for Gemini TTS).
@@ -561,17 +563,47 @@ def _gemini_tts_completion(model: str, text: str, voice: str, api_key: str) -> b
     """
     import litellm
 
+    request_options = {} if timeout is None else {"timeout": timeout, "num_retries": 0}
     response = litellm.completion(
         model=model,
         messages=[{"role": "user", "content": text}],
         modalities=["audio"],
         audio={"voice": _gemini_voice(voice), "format": "pcm16"},
         api_key=api_key,
+        **request_options,
     )
     audio = response.choices[0].message.audio
     if audio is None or not getattr(audio, "data", None):
         raise ValueError("Gemini TTS response contained no audio data")
     return _pcm16_to_wav(base64.b64decode(audio.data))
+
+
+def _generate_speech_bytes(
+    tts_config: dict,
+    text: str,
+    *,
+    speed: float = 1.0,
+    response_format: str = "mp3",
+    timeout: float | None = None,
+) -> tuple[bytes, str]:
+    """Use a resolved TTS configuration without saving a file or conversation record."""
+    import litellm
+
+    model = tts_config["tts_model"]
+    voice = tts_config["voice"]
+    api_key = tts_config["api_key"]
+    if model.startswith("gemini/"):
+        return _gemini_tts_completion(model, text, voice, api_key, timeout=timeout), "wav"
+
+    params = {"model": model, "input": text, "voice": voice, "api_key": api_key}
+    if speed != 1.0:
+        params["speed"] = speed
+    if response_format != "mp3":
+        params["response_format"] = response_format
+    if timeout is not None:
+        params.update(timeout=timeout, max_retries=0)
+    response = litellm.speech(**params)
+    return response.content, response_format
 
 
 def _resolve_tts_config(
@@ -805,35 +837,12 @@ async def handle_generate_audio(
 
         normalized_model = tts_config["tts_model"]
         voice            = tts_config["voice"]
-        api_key          = tts_config["api_key"]
-        provider_name    = tts_config["provider_name"]
         tts_source       = tts_config["source"]
         tts_provider_doc = tts_config["provider_doc"]
 
-        import litellm
-
-        if normalized_model.startswith("gemini/"):
-            # Gemini TTS returns PCM16; deliver as WAV regardless of the
-            # requested response_format (mp3 etc. is not produced).
-            response_format = "wav"
-            audio_bytes = await asyncio.to_thread(
-                _gemini_tts_completion, normalized_model, input, voice, api_key
-            )
-        else:
-            speech_params: dict = {
-                "model": normalized_model,
-                "input": input,
-                "voice": voice,
-                "api_key": api_key,
-            }
-            if speed != 1.0:
-                speech_params["speed"] = speed
-            if response_format != "mp3":
-                speech_params["response_format"] = response_format
-
-            # LiteLLM speech returns HttpxBinaryResponseContent
-            response = await asyncio.to_thread(litellm.speech, **speech_params)
-            audio_bytes = response.content
+        audio_bytes, response_format = await asyncio.to_thread(
+            _generate_speech_bytes, tts_config, input, speed=speed, response_format=response_format,
+        )
 
         # Get conversation_index for message ordering
         conversation_index = None

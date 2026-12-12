@@ -14,6 +14,7 @@ from huf.ai.conversation.history import (  # noqa: F401
     safe_history_split,
 )
 from huf.ai.conversation.tool_results import _synthesize_assistant_tool_call, supersede_duplicate_tool_results
+from huf.ai.conversation_access import check_conversation_access
 from huf.permissions import has_capability
 
 
@@ -306,6 +307,7 @@ class ConversationManager:
                     _("Conversation not found or access denied."),
                     frappe.PermissionError
                 )
+            check_conversation_access(conversation_id)
             if conversation.is_active:
                 return conversation
 
@@ -324,6 +326,7 @@ class ConversationManager:
         )
 
         if conversation:
+            check_conversation_access(conversation[0].name)
             return frappe.get_doc("Agent Conversation", conversation[0].name)
 
         # Create new conversation

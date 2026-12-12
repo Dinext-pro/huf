@@ -15,6 +15,7 @@ from huf.ai import media_prep
 from huf.ai import sdk_tools
 from huf.ai.agent.access import assert_agent_access
 from huf.ai.agent.integration import _is_truthy, _resolve_effective_model, _run_async_safely, run_agent_sync
+from huf.ai.conversation_access import check_conversation_access
 from huf.ai.conversation_manager import ConversationManager
 
 
@@ -298,6 +299,7 @@ def get_history(conversation_id: str = None, limit: int = 200):
         # owner or a System Manager may read it.
         frappe.throw(_("You do not have access to this conversation."), frappe.PermissionError)
 
+    check_conversation_access(conversation_id)
     messages = frappe.get_all(
         "Agent Message",
         filters={"conversation": conversation_id},

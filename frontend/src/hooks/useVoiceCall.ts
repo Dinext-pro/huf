@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { call } from '@/lib/frappe-sdk';
 import { getFrappeErrorMessage } from '@/lib/frappe-error';
+import { endHufSession, startHufSession, type VoiceSessionActions, type VoiceStartSessionResult } from './voice/sessionActions';
 
 export type VoiceCallStatus = 'idle' | 'connecting' | 'live' | 'error' | 'ended';
 
@@ -22,27 +22,6 @@ export interface UseVoiceCallResult {
   isMuted: boolean;
   transcript: TranscriptTurn[];
 }
-
-/**
- * Real response shapes returned by `huf.ai.voice.api.start_session`
- * (see huf/ai/voice/README.md — this is the frozen contract).
- */
-interface ElevenLabsStartSessionResult {
-  engine: 'elevenlabs_convai';
-  signed_url: string;
-  agent_id: string;
-  conversation_id?: string;
-  dynamic_variables?: Record<string, string>;
-}
-
-interface LitellmRealtimeStartSessionResult {
-  engine: 'litellm_realtime';
-  session_id: string;
-  sidecar_ws_path: string;
-  conversation_id?: string;
-}
-
-type StartSessionResult = ElevenLabsStartSessionResult | LitellmRealtimeStartSessionResult;
 
 // PCM16 mono @ 16kHz is ElevenLabs' documented default input format for the
 // browser Conversational AI WebSocket path. If a deployment overrides the
@@ -128,6 +107,7 @@ function base64FromArrayBuffer(buffer: ArrayBuffer): string {
 export function useVoiceCall(
   agentName: string,
   conversationId: string | undefined,
+  { startSession = startHufSession, endSession = endHufSession }: VoiceSessionActions = {},
 ): UseVoiceCallResult {
   const [status, setStatus] = useState<VoiceCallStatus>('idle');
   const [error, setError] = useState<string | null>(null);
@@ -141,25 +121,14 @@ export function useVoiceCall(
   const processorRef = useRef<ScriptProcessorNode | null>(null);
   const sourceNodeRef = useRef<MediaStreamAudioSourceNode | null>(null);
   const sessionIdRef = useRef<string | null>(null);
-  const engineRef = useRef<StartSessionResult['engine'] | null>(null);
+  const currentCallRef = useRef<AbortController | null>(null);
   const isMutedRef = useRef(false);
   const playbackTimeRef = useRef(0);
-  // Tracks the latest status so close/error listeners registered at start()
-  // time can check "were we actually live" without stale closures.
-  const statusRef = useRef(status);
   // litellm_realtime streams the agent's transcript as delta/done events
   // with no turn id of its own to key off — this tracks the in-progress
   // turn's locally-generated id so successive deltas update the same entry,
   // and is cleared on "done" so the next response starts a fresh turn.
   const streamingAgentTurnIdRef = useRef<string | null>(null);
-
-  useEffect(() => {
-    isMutedRef.current = isMuted;
-  }, [isMuted]);
-
-  useEffect(() => {
-    statusRef.current = status;
-  }, [status]);
 
   const teardownAudio = useCallback(() => {
     if (processorRef.current) {
@@ -192,7 +161,8 @@ export function useVoiceCall(
     if (wsRef.current) {
       const ws = wsRef.current;
       wsRef.current = null;
-      // Avoid firing onclose/onerror handlers after a deliberate stop().
+      // Detach handlers before a deliberate close.
+      ws.onopen = null;
       ws.onclose = null;
       ws.onerror = null;
       ws.onmessage = null;
@@ -246,8 +216,12 @@ export function useVoiceCall(
   );
 
   const startMicCapture = useCallback(
-    async (onFrame: (pcm16: ArrayBuffer) => void) => {
+    async (signal: AbortSignal, onFrame: (pcm16: ArrayBuffer) => void) => {
       const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      if (signal.aborted) {
+        stream.getTracks().forEach((track) => track.stop());
+        return;
+      }
       mediaStreamRef.current = stream;
 
       const AudioContextCtor = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
@@ -285,67 +259,64 @@ export function useVoiceCall(
     [],
   );
 
-  const stop = useCallback(async () => {
-    const engine = engineRef.current;
-    const sessionId = sessionIdRef.current;
+  const releaseSession = useCallback(async (sessionId: string | null) => {
+    if (!sessionId) return;
+    try {
+      await endSession(agentName, sessionId);
+    } catch {
+      // Local resources have already been released.
+    }
+  }, [agentName, endSession]);
 
+  const releaseCall = useCallback(() => {
+    currentCallRef.current?.abort();
+    currentCallRef.current = null;
+    const sessionId = sessionIdRef.current;
+    sessionIdRef.current = null;
     closeSocket();
     teardownAudio();
+    return releaseSession(sessionId);
+  }, [closeSocket, releaseSession, teardownAudio]);
 
-    // ElevenLabs has no server-side session to end (base-class no-op per the
-    // README) — only litellm_realtime carries a real session_id to release.
-    if (engine === 'litellm_realtime' && sessionId) {
-      try {
-        await call.post('huf.ai.voice.api.end_session', {
-          agent: agentName,
-          session_id: sessionId,
-        });
-      } catch {
-        // Best-effort — the call is already torn down locally either way.
-      }
-    }
-
-    sessionIdRef.current = null;
-    engineRef.current = null;
+  const stop = useCallback(async () => {
+    const released = releaseCall();
+    isMutedRef.current = false;
     setIsMuted(false);
     setStatus('ended');
-  }, [agentName, closeSocket, teardownAudio]);
+    await released;
+  }, [releaseCall]);
 
-  const handleTransportError = useCallback(
-    (message: string) => {
-      closeSocket();
-      teardownAudio();
-      sessionIdRef.current = null;
-      engineRef.current = null;
-      setError(message);
-      setStatus('error');
-    },
-    [closeSocket, teardownAudio],
-  );
+  const handleTransportError = useCallback((connection: AbortController, message: string) => {
+    if (connection.signal.aborted) return;
+    void releaseCall();
+    setError(message);
+    setStatus('error');
+  }, [releaseCall]);
 
   const start = useCallback(async () => {
-    if (status === 'connecting' || status === 'live') {
-      return;
-    }
+    if (currentCallRef.current) return;
+    const connection = new AbortController();
+    currentCallRef.current = connection;
+    isMutedRef.current = false;
+    setIsMuted(false);
     setError(null);
     setStatus('connecting');
     setTranscript([]);
     streamingAgentTurnIdRef.current = null;
 
-    let result: StartSessionResult;
+    let result: VoiceStartSessionResult;
     try {
-      const response = await call.post('huf.ai.voice.api.start_session', {
-        agent: agentName,
-        conversation_id: conversationId,
-      });
-      result = (response?.message ?? response) as StartSessionResult;
+      result = await startSession(agentName, conversationId);
     } catch (err) {
-      setError(getFrappeErrorMessage(err) || 'Failed to start voice call');
-      setStatus('error');
+      handleTransportError(connection, getFrappeErrorMessage(err) || 'Failed to start voice call');
       return;
     }
 
-    engineRef.current = result.engine;
+    if (connection.signal.aborted) {
+      if (result?.engine === 'litellm_realtime') await releaseSession(result.session_id);
+      return;
+    }
+    if (result?.engine === 'litellm_realtime') sessionIdRef.current = result.session_id;
 
     try {
       // Playback context is created up front so incoming frames can be
@@ -357,7 +328,7 @@ export function useVoiceCall(
         const ws = new WebSocket(result.signed_url);
         wsRef.current = ws;
 
-        ws.addEventListener('open', () => {
+        ws.onopen = () => {
           if (result.dynamic_variables) {
             // ElevenLabs Conversational AI: the client-data message must be
             // the first frame sent after the socket opens.
@@ -369,7 +340,7 @@ export function useVoiceCall(
             );
           }
 
-          startMicCapture((pcm16) => {
+          startMicCapture(connection.signal, (pcm16) => {
             if (ws.readyState !== WebSocket.OPEN) {
               return;
             }
@@ -379,13 +350,13 @@ export function useVoiceCall(
               }),
             );
           }).catch((err) => {
-            handleTransportError(err instanceof Error ? err.message : 'Microphone access failed');
+            handleTransportError(connection, err instanceof Error ? err.message : 'Microphone access failed');
           });
 
           setStatus('live');
-        });
+        };
 
-        ws.addEventListener('message', (event) => {
+        ws.onmessage = (event) => {
           if (typeof event.data !== 'string') {
             return;
           }
@@ -420,19 +391,15 @@ export function useVoiceCall(
           } catch {
             // Malformed/non-JSON frames are ignored.
           }
-        });
+        };
 
-        ws.addEventListener('close', () => {
-          if (statusRef.current === 'live' || statusRef.current === 'connecting') {
-            handleTransportError('Voice call connection closed unexpectedly');
-          }
-        });
-        ws.addEventListener('error', () => {
-          handleTransportError('Voice call connection error');
-        });
+        ws.onclose = () => {
+          handleTransportError(connection, 'Voice call connection closed unexpectedly');
+        };
+        ws.onerror = () => {
+          handleTransportError(connection, 'Voice call connection error');
+        };
       } else {
-        sessionIdRef.current = result.session_id;
-
         // No frontend env var for a sidecar base URL exists in this repo at
         // the time this was written — assumes the sidecar is reverse-proxied
         // at the same origin as the frontend. Adjust per-deployment if the
@@ -442,26 +409,28 @@ export function useVoiceCall(
         const ws = new WebSocket(sidecarUrl);
         wsRef.current = ws;
 
-        ws.addEventListener('open', () => {
-          startMicCapture((pcm16) => {
+        ws.onopen = () => {
+          startMicCapture(connection.signal, (pcm16) => {
             if (ws.readyState !== WebSocket.OPEN) {
               return;
             }
             ws.send(pcm16);
           }).catch((err) => {
-            handleTransportError(err instanceof Error ? err.message : 'Microphone access failed');
+            handleTransportError(connection, err instanceof Error ? err.message : 'Microphone access failed');
           });
 
           setStatus('live');
-        });
+        };
 
-        ws.addEventListener('message', (event) => {
+        ws.onmessage = (event) => {
           if (event.data instanceof ArrayBuffer) {
             playIncomingPcm16(event.data);
             return;
           }
           if (event.data instanceof Blob) {
-            void event.data.arrayBuffer().then((buffer) => playIncomingPcm16(buffer));
+            void event.data.arrayBuffer().then((buffer) => {
+              if (!connection.signal.aborted) playIncomingPcm16(buffer);
+            });
             return;
           }
           if (typeof event.data !== 'string') {
@@ -498,33 +467,33 @@ export function useVoiceCall(
           } catch {
             // Non-JSON/malformed string frames are ignored.
           }
-        });
+        };
 
-        ws.addEventListener('close', () => {
-          if (statusRef.current === 'live' || statusRef.current === 'connecting') {
-            handleTransportError('Voice call connection closed unexpectedly');
-          }
-        });
-        ws.addEventListener('error', () => {
-          handleTransportError('Voice call connection error');
-        });
+        ws.onclose = () => {
+          handleTransportError(connection, 'Voice call connection closed unexpectedly');
+        };
+        ws.onerror = () => {
+          handleTransportError(connection, 'Voice call connection error');
+        };
       }
-    } catch (err) {
-      handleTransportError(err instanceof Error ? err.message : 'Failed to open voice call');
+    } catch {
+      handleTransportError(connection, 'Failed to open voice call');
     }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [agentName, conversationId, status, startMicCapture, playIncomingPcm16, handleTransportError, upsertTranscriptTurn]);
+  }, [
+    agentName, conversationId, handleTransportError, playIncomingPcm16, releaseSession,
+    startMicCapture, startSession, upsertTranscriptTurn,
+  ]);
 
-  const mute = useCallback(() => setIsMuted(true), []);
-  const unmute = useCallback(() => setIsMuted(false), []);
+  const mute = useCallback(() => {
+    isMutedRef.current = true;
+    setIsMuted(true);
+  }, []);
+  const unmute = useCallback(() => {
+    isMutedRef.current = false;
+    setIsMuted(false);
+  }, []);
 
-  useEffect(
-    () => () => {
-      closeSocket();
-      teardownAudio();
-    },
-    [closeSocket, teardownAudio],
-  );
+  useEffect(() => () => { void releaseCall(); }, [releaseCall]);
 
   return { status, error, start, stop, mute, unmute, isMuted, transcript };
 }

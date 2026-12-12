@@ -1,4 +1,4 @@
-"""Yandex SpeechKit v3 recognition for short Huf dictation recordings."""
+"""Yandex SpeechKit v3 recognition for Huf audio recordings."""
 
 import base64
 import json
@@ -18,7 +18,7 @@ class SpeechKitError(Exception):
     """The recognition service failed without returning usable results."""
 
 
-def recognize(audio, api_key, folder_id, language=None):
+def recognize(audio, api_key, folder_id, language=None, *, timeout=TIMEOUT):
     language = (language or "ru-RU").replace("_", "-")
     if language == "ru":
         language = "ru-RU"
@@ -38,7 +38,9 @@ def recognize(audio, api_key, folder_id, language=None):
             },
         },
     }
-    deadline = monotonic() + TIMEOUT
+    deadline = monotonic() + timeout
+    poll_interval = 2 if timeout > TIMEOUT else POLL_INTERVAL
+    upload_read_timeout = 30 if timeout > TIMEOUT else 3
 
     def remaining_time():
         remaining = deadline - monotonic()
@@ -46,13 +48,13 @@ def recognize(audio, api_key, folder_id, language=None):
             raise TimeoutError
         return remaining
 
-    def request(method, url, **options):
-        timeout = min(remaining_time(), 3)
+    def request(method, url, *, read_timeout=3, **options):
+        remaining = remaining_time()
         response = session.request(
             method,
             url,
             headers=headers,
-            timeout=(timeout, timeout),
+            timeout=(min(remaining, 3), min(remaining, read_timeout)),
             allow_redirects=False,
             **options,
         )
@@ -70,12 +72,14 @@ def recognize(audio, api_key, folder_id, language=None):
 
     try:
         with requests.Session() as session:
-            operation = get_operation("POST", f"{BASE_URL}/stt/v3/recognizeFileAsync", json=payload)
+            operation = get_operation(
+                "POST", f"{BASE_URL}/stt/v3/recognizeFileAsync", json=payload, read_timeout=upload_read_timeout
+            )
             operation_id = operation["id"]
             if not re.fullmatch(r"[a-zA-Z0-9_-]{1,128}", operation_id):
                 raise SpeechKitError
             while not operation.get("done") and not operation.get("error"):
-                sleep(min(POLL_INTERVAL, remaining_time()))
+                sleep(min(poll_interval, remaining_time()))
                 operation = get_operation("GET", f"{OPERATION_URL}/{operation_id}")
             if operation.get("error"):
                 raise SpeechKitError

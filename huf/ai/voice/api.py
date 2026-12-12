@@ -17,6 +17,7 @@ import frappe
 from frappe import _
 
 from huf.ai.agent.access import assert_agent_access
+from huf.ai.conversation_access import check_conversation_access
 from huf.ai.voice import get_engine, get_engine_class, supported_engines
 from huf.ai.voice.engines.base import VoiceEngine
 from huf.ai.voice.history import mint_voice_session
@@ -56,6 +57,7 @@ def _check_conversation_access(agent_doc, conversation_id: str) -> None:
 		# Same generic message/exception as a missing id, so this can't be used
 		# to enumerate valid conversation names (existence oracle).
 		frappe.throw(_("Conversation not found or access denied."), frappe.PermissionError)
+	check_conversation_access(conversation_id)
 
 
 def _get_agent_voice_config(agent_doc) -> tuple[str, dict[str, Any]]:

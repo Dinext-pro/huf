@@ -643,16 +643,15 @@ def _validate_dictation_wav(audio: bytes) -> None:
         frappe.throw(_("Record valid mono WAV audio."))
 
 
-def _speechkit_transcription(audio: bytes, provider_doc, api_key: str, language: str | None) -> str:
+def _speechkit_transcription(
+    audio: bytes, provider_doc, api_key: str, language: str | None, *, timeout: float = speechkit.TIMEOUT
+) -> str:
     folder_id = frappe.conf.get("yandex_speechkit_folder_id")
-    if (
-        not folder_id
-        or (provider_doc.api_base_url or "").rstrip("/") != speechkit.BASE_URL
-    ):
+    if not folder_id or (provider_doc.api_base_url or "").rstrip("/") != speechkit.BASE_URL:
         frappe.throw(_("Yandex SpeechKit is not configured for this site."))
 
     try:
-        return speechkit.recognize(audio, api_key, folder_id, language)
+        return speechkit.recognize(audio, api_key, folder_id, language, timeout=timeout)
     except TimeoutError:
         frappe.throw(_("Speech recognition took too long. Try a shorter recording."))
     except speechkit.SpeechKitError:

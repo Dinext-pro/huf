@@ -20,6 +20,7 @@ from frappe import _
 from frappe.utils import now
 
 from huf.ai.agent.integration import _run_async_safely
+from huf.ai.conversation_access import check_conversation_access
 from huf.ai.conversation_manager import ConversationManager
 from huf.ai.providers.litellm import get_simple_completion
 
@@ -66,6 +67,7 @@ def fork_conversation_impl(
             frappe.PermissionError,
         )
 
+    check_conversation_access(conversation_id)
     if not frappe.has_permission("Agent Conversation", "create"):
         frappe.throw(
             _("Not permitted to create Agent Conversation"),

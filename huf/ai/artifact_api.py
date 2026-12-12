@@ -13,6 +13,8 @@ artifact stays limited to the conversation owner and System Manager.
 import frappe
 from frappe import _
 
+from huf.ai.conversation_access import check_conversation_access
+
 
 def _get_conversation(conversation: str):
 	if not conversation:
@@ -38,6 +40,7 @@ def _check_conversation_access(conversation: str) -> None:
 	"""
 	if not _is_owner_or_system_manager(_get_conversation(conversation)):
 		_deny()
+	check_conversation_access(conversation)
 
 
 def _check_conversation_read_access(conversation: str) -> None:
@@ -49,11 +52,9 @@ def _check_conversation_read_access(conversation: str) -> None:
 	"""
 	conv_doc = _get_conversation(conversation)
 
-	if _is_owner_or_system_manager(conv_doc):
-		return
-
-	if not frappe.has_permission("Agent Conversation", "read", doc=conv_doc):
+	if not _is_owner_or_system_manager(conv_doc) and not frappe.has_permission("Agent Conversation", "read", doc=conv_doc):
 		_deny()
+	check_conversation_access(conversation)
 
 
 @frappe.whitelist()

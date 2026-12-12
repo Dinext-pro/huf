@@ -7,9 +7,10 @@
     "main": "index.js",
     "scripts": {
       "dev": "cd frontend && yarn dev",
-      "install": "cd frontend && yarn install",
+      "install": "npm run install-frontend",
+      "install-frontend": "npm --prefix frontend ci --include=dev",
       "build": "yarn build-frontend",
-      "build-frontend": "cd frontend && yarn install && yarn build",
-      "postinstall": "cd frontend && yarn install && yarn build"
+      "build-frontend": "npm run install-frontend && npm --prefix frontend run build",
+      "postinstall": "npm --prefix frontend run build"
     }
 }
