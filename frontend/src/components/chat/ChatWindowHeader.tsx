@@ -105,7 +105,7 @@ export function ChatWindowHeader({
             // AutomationFormPage already reads `?agent=` to pre-select the
             // Agent on the create form; the rest (instruction, description)
             // is left for the user to fill in from what they just discussed
-            // -- see huf.ai.automation_api.draft_automation_from_conversation.
+            // -- see huf.ai.automation.api.draft_automation_from_conversation.
             navigate(`/automations/new?agent=${encodeURIComponent(draft.agent)}`);
         } catch (error) {
             // draftAutomationFromConversation re-throws via handleFrappeError
@@ -284,6 +284,7 @@ export function ChatWindowHeader({
                 <span className="truncate text-[14px] font-[590] tracking-[-0.01em] text-ink">
                     {conversationTitle || agent.agent_name}
                 </span>
+                {conversationTitle && <span className="shrink-0 text-micro text-steel-soft">{agent.agent_name}</span>}
                 {conversationHost && <DesktopHostBadge host={conversationHost} compact />}
                 <span className="flex-1" />
                 <AnalyticsPaneToggle open={analyticsPaneOpen} onToggle={onToggleAnalyticsPane} />
@@ -323,6 +324,7 @@ export function ChatWindowHeader({
                     <span className="truncate text-[14px] font-[590] tracking-[-0.01em] text-ink">
                         {conversationTitle || agent.agent_name}
                     </span>
+                    {conversationTitle && <span className="shrink-0 text-micro text-steel-soft">{agent.agent_name}</span>}
                     <ChevronDown className="size-[14px] shrink-0 text-steel-soft" />
                 </button>
             </AgentSwitcher>

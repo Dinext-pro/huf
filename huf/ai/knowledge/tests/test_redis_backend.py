@@ -3,18 +3,43 @@
 
 """Tests for the Redis knowledge backend and its hook registration.
 
-The backend talks to RediSearch through redisvl directly. Unit tests mock the
-redis client and redisvl SearchIndex (no live Redis server required); the
-schema, filter-expression, and query construction use real redisvl objects.
+Unit tests use doubles for the Redis client and RedisVL. They verify the
+schema, filters, and query arguments Huf sends to RedisVL.
 """
 
 import unittest
+from dataclasses import dataclass
 from unittest.mock import MagicMock, patch
 
 import frappe
 
 from huf.ai.knowledge.backends import redis_backend as rb
 from huf.ai.knowledge.backends.redis_backend import RedisBackend
+
+
+@dataclass(frozen=True)
+class _TagExpression:
+	terms: tuple[tuple[str, object], ...]
+
+	def __and__(self, other):
+		return _TagExpression(self.terms + other.terms)
+
+
+class _Tag:
+	def __init__(self, field):
+		self.field = field
+
+	def __eq__(self, value):
+		return _TagExpression(((self.field, value),))
+
+
+@dataclass
+class _VectorQuery:
+	vector: list[float]
+	vector_field_name: str
+	num_results: int
+	filter_expression: _TagExpression
+	return_fields: list[str]
 
 
 class TestRedisBackend(unittest.TestCase):
@@ -49,6 +74,24 @@ class TestRedisBackend(unittest.TestCase):
 		self.patcher_logger = patch.object(frappe, "logger", MagicMock())
 		self.patcher_logger.start()
 
+		self.mock_redis_module = MagicMock()
+		self.mock_redis_client = self.mock_redis_module.Redis.return_value
+		self.mock_index_cls = MagicMock()
+		self.mock_index = self.mock_index_cls.return_value
+		self.mock_schema_cls = MagicMock(spec_set=["from_dict"])
+
+		patchers = [
+			patch.object(rb, "REDIS_DEPS_AVAILABLE", True),
+			patch.object(rb, "redis", self.mock_redis_module, create=True),
+			patch.object(rb, "SearchIndex", self.mock_index_cls, create=True),
+			patch.object(rb, "IndexSchema", self.mock_schema_cls, create=True),
+			patch.object(rb, "Tag", _Tag, create=True),
+			patch.object(rb, "VectorQuery", _VectorQuery, create=True),
+		]
+		for patcher in patchers:
+			patcher.start()
+			self.addCleanup(patcher.stop)
+
 	def tearDown(self):
 		self.patcher_config.stop()
 		self.patcher_embeds.stop()
@@ -74,25 +117,7 @@ class TestRedisBackend(unittest.TestCase):
 			frappe.local.message_log = self._previous_message_log
 
 	def _initialize(self, config=None):
-		"""Initialize the backend with the redis client and SearchIndex mocked."""
-		config = config or {"vector_dimension": 1536}
-
-		self.mock_redis_module = MagicMock()
-		self.mock_redis_client = MagicMock()
-		self.mock_redis_module.Redis.return_value = self.mock_redis_client
-		self.mock_index = MagicMock()
-		self.mock_index_cls = MagicMock(return_value=self.mock_index)
-
-		patchers = [
-			patch.object(rb, "REDIS_DEPS_AVAILABLE", True),
-			patch.object(rb, "redis", self.mock_redis_module, create=True),
-			patch.object(rb, "SearchIndex", self.mock_index_cls, create=True),
-		]
-		for patcher in patchers:
-			patcher.start()
-			self.addCleanup(patcher.stop)
-
-		self.backend.initialize("test_source", config)
+		self.backend.initialize("test_source", config or {})
 
 	def test_initialize(self):
 		"""Initialization builds a Redis client, IndexSchema, and SearchIndex."""
@@ -111,8 +136,8 @@ class TestRedisBackend(unittest.TestCase):
 
 		self.mock_redis_module.Redis.assert_called_once_with(host="localhost", port=6379)
 
-		schema = self.mock_index_cls.call_args[0][0]
-		schema_dict = schema.to_dict()
+		self.mock_schema_cls.from_dict.assert_called_once()
+		(schema_dict,) = self.mock_schema_cls.from_dict.call_args.args
 		self.assertEqual(schema_dict["index"]["name"], "test_test_source")
 		vector_field = next(f for f in schema_dict["fields"] if f["type"] == "vector")
 		self.assertEqual(vector_field["attrs"]["dims"], 1536)
@@ -121,24 +146,16 @@ class TestRedisBackend(unittest.TestCase):
 		self.assertIn("knowledge_source", tag_names)
 		self.assertIn("input_id", tag_names)
 
-		self.assertIs(self.mock_index_cls.call_args[0][1], self.mock_redis_client)
+		self.mock_index_cls.assert_called_once_with(
+			self.mock_schema_cls.from_dict.return_value, self.mock_redis_client
+		)
 		self.mock_index.create.assert_called_once_with(overwrite=False)
 
 	def test_initialize_existing_index_is_ok(self):
 		"""An 'index already exists' error from create() is tolerated."""
-		config = {"vector_dimension": 1536}
-
-		self.mock_redis_module = MagicMock()
-		self.mock_index = MagicMock()
 		self.mock_index.create.side_effect = Exception("Index already exists")
-		mock_index_cls = MagicMock(return_value=self.mock_index)
 
-		with (
-			patch.object(rb, "REDIS_DEPS_AVAILABLE", True),
-			patch.object(rb, "redis", self.mock_redis_module, create=True),
-			patch.object(rb, "SearchIndex", mock_index_cls, create=True),
-		):
-			self.backend.initialize("test_source", config)
+		self._initialize()
 
 		self.assertTrue(self.backend._initialized)
 
@@ -163,9 +180,11 @@ class TestRedisBackend(unittest.TestCase):
 
 	def test_initialize_without_dependencies(self):
 		"""Initialization fails with a clear error when redisvl is missing."""
-		with patch.object(rb, "REDIS_DEPS_AVAILABLE", False):
-			with self.assertRaises(frappe.ValidationError):
-				self.backend.initialize("test_source", {})
+		with (
+			patch.object(rb, "REDIS_DEPS_AVAILABLE", False),
+			self.assertRaisesRegex(frappe.ValidationError, r"redisvl>=0\.5 is required"),
+		):
+			self.backend.initialize("test_source", {})
 
 	def test_initialize_invalid_prefix(self):
 		"""An invalid index prefix is rejected during validation."""
@@ -253,13 +272,14 @@ class TestRedisBackend(unittest.TestCase):
 		self.assertNotIn("knowledge_source", results[0].metadata)
 		self.assertEqual(results[0].metadata["input_id"], "input_1")
 
-		query_arg = self.mock_index.query.call_args[0][0]
-		self.assertEqual(query_arg._num_results, 5)
-		filter_str = str(query_arg._filter_expression)
-		self.assertIn("site_name", filter_str)
-		self.assertIn("test_site", filter_str)
-		self.assertIn("knowledge_source", filter_str)
-		self.assertIn("test_source", filter_str)
+		query_arg = self.mock_index.query.call_args.args[0]
+		self.assertEqual(query_arg.num_results, 5)
+		self.assertEqual(query_arg.vector, [0.1] * 1536)
+		self.assertEqual(query_arg.vector_field_name, "vector")
+		self.assertEqual(
+			query_arg.filter_expression.terms,
+			(("site_name", "test_site"), ("knowledge_source", "test_source")),
+		)
 
 	def test_search_with_caller_filters(self):
 		"""Caller-supplied filters are ANDed onto the scoping expression."""
@@ -268,9 +288,15 @@ class TestRedisBackend(unittest.TestCase):
 
 		self.backend.search("test query", filters={"input_type": "document"})
 
-		filter_str = str(self.mock_index.query.call_args[0][0]._filter_expression)
-		self.assertIn("input_type", filter_str)
-		self.assertIn("document", filter_str)
+		query_arg = self.mock_index.query.call_args.args[0]
+		self.assertEqual(
+			query_arg.filter_expression.terms,
+			(
+				("site_name", "test_site"),
+				("knowledge_source", "test_source"),
+				("input_type", "document"),
+			),
+		)
 
 	def test_search_empty_query(self):
 		"""An empty query short-circuits without touching the index."""
@@ -300,6 +326,16 @@ class TestRedisBackend(unittest.TestCase):
 		# Regression guard: the old test asserted on delete_nodes, which no
 		# implementation path calls. Deletion goes through ft().search + delete.
 		self.mock_index.query.assert_not_called()
+
+	def test_delete_chunks_error_propagates(self):
+		"""A RediSearch failure during delete propagates so re-index never appends duplicates."""
+		self._initialize()
+		mock_ft = MagicMock()
+		mock_ft.search.side_effect = RuntimeError("boom")
+		self.mock_redis_client.ft.return_value = mock_ft
+
+		with self.assertRaises(RuntimeError):
+			self.backend.delete_chunks("input_1")
 
 	def test_delete_chunks_escapes_tag_query(self):
 		"""Non-alphanumeric characters in the input_id are escaped for the tag query."""

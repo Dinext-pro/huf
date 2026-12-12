@@ -4,20 +4,22 @@
 """Tests for the FAISS knowledge backend and its built-in registration.
 
 The backend uses the LlamaIndex FAISS adapter (in-memory index, explicit
-persistence) plus a pickled chunk sidecar for text/metadata. Unit tests mock
-the ``faiss`` module, ``FaissVectorStore``, and the filesystem; the sidecar
-mapping, score normalisation, and delete-by-rebuild logic run for real.
+persistence) plus a pickled chunk sidecar for text/metadata. Unit tests replace
+FAISS, LlamaIndex and filesystem calls. Sidecar mapping, score normalisation,
+and delete-by-rebuild logic run in the backend.
 """
 
 import os
 import pickle
 import unittest
+from functools import partial
 from types import SimpleNamespace
 from unittest.mock import MagicMock, mock_open, patch
 
 import frappe
 
 from huf.ai.knowledge.backends import faiss_backend as fb
+from huf.ai.knowledge.backends import llamaindex_base as lb
 from huf.ai.knowledge.backends.faiss_backend import FaissBackend
 
 
@@ -80,14 +82,14 @@ class TestFaissBackend(unittest.TestCase):
 		else:
 			frappe.local.message_log = self._previous_message_log
 
-	def _initialize(self, config=None, index_exists=False, sidecar=None):
-		"""Initialize the backend with faiss, FaissVectorStore, and the FS mocked."""
+	def _initialize(self, config=None, index_exists=False, sidecar=None, persisted_dimension=None):
+		"""Initialize the backend with the vector libraries and filesystem mocked."""
 		config = config or {"vector_dimension": 1536}
 		dimension = int(config.get("vector_dimension") or 1536)
 
 		self.mock_faiss = MagicMock()
 		self.mock_index = MagicMock()
-		self.mock_index.d = dimension
+		self.mock_index.d = dimension if persisted_dimension is None else persisted_dimension
 		self.mock_index.ntotal = 0
 		self.mock_index.is_trained = True
 		self.mock_faiss.IndexFlatL2.return_value = self.mock_index
@@ -101,12 +103,17 @@ class TestFaissBackend(unittest.TestCase):
 		self.mock_store_class.from_persist_path.return_value = self.mock_vector_store
 
 		self.mock_file_open = mock_open(read_data=pickle.dumps(sidecar or {}))
+		storage_context = MagicMock()
 
 		patchers = [
+			patch.object(fb, "LLAMAINDEX_AVAILABLE", True),
 			patch.object(fb, "FAISS_DEPS_AVAILABLE", True),
 			patch.object(fb, "faiss", self.mock_faiss, create=True),
 			patch.object(fb, "FaissVectorStore", self.mock_store_class, create=True),
-			patch.object(fb, "StorageContext", MagicMock(), create=True),
+			patch.object(fb, "Document", SimpleNamespace, create=True),
+			patch.object(fb, "VectorStoreQuery", partial(SimpleNamespace, filters=None), create=True),
+			patch.object(fb, "StorageContext", storage_context, create=True),
+			patch.object(lb, "StorageContext", storage_context, create=True),
 			patch.object(fb, "get_files_path", return_value="/tmp/files"),
 			patch("os.makedirs"),
 			patch("os.path.exists", return_value=index_exists),
@@ -165,28 +172,21 @@ class TestFaissBackend(unittest.TestCase):
 
 	def test_initialize_rejects_dimension_mismatch(self):
 		"""A persisted index with a different dimension fails loudly."""
-		with (
-			patch.object(fb, "FAISS_DEPS_AVAILABLE", True),
-			patch.object(fb, "faiss", MagicMock(), create=True),
-			patch.object(fb, "FaissVectorStore", MagicMock(), create=True),
-			patch.object(fb, "StorageContext", MagicMock(), create=True),
-			patch.object(fb, "get_files_path", return_value="/tmp/files"),
-			patch("os.makedirs"),
-			patch("os.path.exists", return_value=True),
-		):
-			store = MagicMock()
-			store.client.d = 768
-			fb.FaissVectorStore.from_persist_path.return_value = store
-			with self.assertRaises(frappe.ValidationError) as ctx:
-				self.backend.initialize("test_source", {"vector_dimension": 1536})
-		self.assertIn("dimension 768", str(ctx.exception))
+		with self.assertRaisesRegex(frappe.ValidationError, "dimension 768"):
+			self._initialize({"vector_dimension": 1536}, index_exists=True, persisted_dimension=768)
 
 	def test_initialize_without_dependencies(self):
-		"""Initialization fails with a clear error when faiss deps are missing."""
-		with patch.object(fb, "FAISS_DEPS_AVAILABLE", False):
-			with self.assertRaises(frappe.ValidationError) as ctx:
+		"""Initialization reports missing LlamaIndex core or FAISS packages."""
+		for core_available, faiss_available in ((True, False), (False, True)):
+			with (
+				self.subTest(core_available=core_available, faiss_available=faiss_available),
+				patch.object(fb, "LLAMAINDEX_AVAILABLE", core_available),
+				patch.object(fb, "FAISS_DEPS_AVAILABLE", faiss_available),
+				self.assertRaisesRegex(
+					frappe.ValidationError, "llama-index-vector-stores-faiss and faiss-cpu are required"
+				),
+			):
 				self.backend.initialize("test_source", {})
-		self.assertIn("llama-index-vector-stores-faiss", str(ctx.exception))
 
 	def test_validate_config_rejects_bad_dimension(self):
 		self.backend.knowledge_source = "test_source"
@@ -366,15 +366,14 @@ class TestFaissBackend(unittest.TestCase):
 		self.assertEqual(self.mock_faiss.IndexFlatL2.call_count, flat_calls_before)
 		self.assertEqual(len(self.backend._chunk_store), 2)
 
-	def test_delete_chunks_error_returns_zero(self):
+	def test_delete_chunks_error_propagates(self):
 		"""A failure during the rebuild is logged and reported as 0."""
 		self._initialize()
 		self.backend.add_chunks(self._chunks(2))
 
 		with patch.object(self.backend, "_rebuild_index", side_effect=RuntimeError("boom")):
-			deleted = self.backend.delete_chunks("input_1")
-
-		self.assertEqual(deleted, 0)
+			with self.assertRaises(RuntimeError):
+				self.backend.delete_chunks("input_1")
 
 	def test_clear(self):
 		"""Clear resets the index and sidecar to empty and persists them."""

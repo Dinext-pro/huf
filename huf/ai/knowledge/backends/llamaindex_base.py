@@ -9,6 +9,8 @@ HUF-side machinery: chunk-to-Document conversion with HUF-generated embeddings,
 VectorStoreQuery-based search, and metadata-filter scoping.
 """
 
+from __future__ import annotations
+
 import uuid
 from abc import ABC, abstractmethod
 from typing import Any

@@ -1,11 +1,14 @@
+import { ConnectionIndicator } from './common/ConnectionIndicator';
 import * as React from "react"
-import { ArrowLeft, Home, ChartColumnIncreasing, SquareAsterisk, FileText, Workflow, Database, Layers, MessageSquare, Zap, Server, Users, BookOpen, Link2, Terminal, Settings, LayoutGrid, Brain, Sparkles, SquareChevronRight, ChevronsLeftRightEllipsis, GlobeLock, Keyboard, SlidersHorizontal, type LucideIcon } from "lucide-react"
+import { ArrowLeft, Home, ChartColumnIncreasing, SquareAsterisk, FileText, Workflow, Database, Layers, MessageSquare, Clock, Activity, Cpu, Server, Users, BookOpen, Link2, Terminal, Settings, LayoutGrid, Brain, Sparkles, SquareChevronRight, ChevronsLeftRightEllipsis, GlobeLock, MessageCircle, Send, Keyboard, SlidersHorizontal, Boxes, type LucideIcon } from "lucide-react"
+import { SOLUTIONS_WORD } from "@/components/solutions/labels"
 import { useLocation } from "react-router-dom"
 
 import { NavMain } from "@/components/nav-main"
 import { NavUser } from "@/components/nav-user"
 import { AppSidebarHeader } from "@/components/app-sidebar-header"
 import { usePermissions } from "@/contexts/PermissionsContext"
+import { PAGE_ACCESS } from "@/lib/permissions/pageAccess"
 import { fetchDocCountQuiet } from "@/services/utilsApi"
 import { doctype } from "@/data/doctypes"
 import { ShortcutKey } from "@/components/ui/shortcut-key"
@@ -32,7 +35,7 @@ export const dashboardNavItems = [
     title: "Hub",
     url: "/",
     icon: Home,
-    capability: null,
+    capability: PAGE_ACCESS.hub as unknown as string[],
   },
 ]
 
@@ -53,6 +56,12 @@ export const useNavItems = [
     url: "/chat",
     icon: MessageSquare,
     capability: "chat.use",
+  },
+  {
+    title: SOLUTIONS_WORD,
+    url: "/solutions",
+    icon: Boxes,
+    capability: "system.integrations.manage",
   },
 ]
 
@@ -94,7 +103,7 @@ export const buildNavItems = [
   {
     title: "Automations",
     url: "/automations",
-    icon: Zap,
+    icon: Clock,
     capability: "agent.use",
     badge: "Experimental",
   },
@@ -113,10 +122,16 @@ export const libraryNavItems = [
     capability: "agent.use",
   },
   {
-    title: "Sources",
+    title: "Knowledge",
     url: "/knowledge",
     icon: BookOpen,
     capability: "agent.use",
+  },
+  {
+    title: "Providers",
+    url: "/providers",
+    icon: Cpu,
+    capability: "system.providers.manage",
   },
   {
     title: "Tables",
@@ -135,12 +150,12 @@ export const operateNavItems = [
 		title: "Dashboard",
 		url: "/dashboard",
 		icon: ChartColumnIncreasing,
-		capability: null,
+		capability: PAGE_ACCESS.dashboard,
 	},
 	{
 		title: "Executions",
 		url: "/executions",
-		icon: Zap,
+		icon: Activity,
 		capability: "agent.use",
 		badge: "Experimental",
 	},
@@ -161,9 +176,11 @@ export const settingsNavGroups: Array<{ label?: string; items: Array<{ title: st
   {
     items: [
       { title: "General", url: "/settings/general", icon: SlidersHorizontal, capability: null },
-      { title: "AI providers & models", url: "/providers", icon: Layers, capability: "system.providers.manage" },
+      { title: "AI providers & models", url: "/providers", icon: Cpu, capability: "system.providers.manage" },
       { title: "MCP servers", url: "/mcp", icon: Server, capability: "system.mcp.manage" },
       { title: "Gateways", url: "/gateways", icon: GlobeLock, capability: "system.integrations.manage" },
+      { title: "Channels", url: "/channels", icon: MessageCircle, capability: "system.integrations.manage" },
+      { title: "Telegram", url: "/telegram", icon: Send, capability: "system.integrations.manage" },
       { title: "Integrations", url: "/integrations", icon: Link2, capability: "system.integrations.manage" },
       { title: "Code execution", url: "/execution-profiles", icon: SquareChevronRight, capability: "agent.use" },
       { title: "SSH connections", url: "/ssh-connections", icon: ChevronsLeftRightEllipsis, capability: "agent.use" },
@@ -205,7 +222,10 @@ export function AppSidebar({ ...props }: React.ComponentProps<typeof Sidebar>) {
   const [agentCount, setAgentCount] = React.useState<number | undefined>(undefined)
   const { setOpen: setShortcutsHelpOpen } = useShortcutsHelp()
 
+  // Only people whose role reads agents ask for the count; everyone else would get a refusal in the background.
+  const canSeeAgents = !isLoading && hasCapability("agent.use")
   React.useEffect(() => {
+    if (!canSeeAgents) return
     let cancelled = false
     fetchDocCountQuiet(doctype.Agent).then((count) => {
       if (!cancelled) {
@@ -215,7 +235,7 @@ export function AppSidebar({ ...props }: React.ComponentProps<typeof Sidebar>) {
     return () => {
       cancelled = true
     }
-  }, [])
+  }, [canSeeAgents])
 
 	const isPathInItems = (items: { url: string }[]) =>
 		items.some(
@@ -322,6 +342,9 @@ export function AppSidebar({ ...props }: React.ComponentProps<typeof Sidebar>) {
             </SidebarMenuItem>
           </SidebarMenu>
         )}
+        <div className="px-4 py-1 flex justify-end group-data-[collapsible=icon]:justify-center">
+          <ConnectionIndicator />
+        </div>
         <NavUser />
       </SidebarFooter>
       <SidebarRail />

@@ -21,8 +21,10 @@ import io
 import re
 import unittest
 import zipfile
+from unittest.mock import patch
 
 import frappe
+from pypdf import PdfReader
 
 from huf.ai.artifact_export_api import export_document_content, preview_document_file
 from huf.ai.artifacts.render import design_tokens
@@ -198,7 +200,7 @@ class TestDocxFidelity(unittest.TestCase):
 
 
 class TestFormatPreviewIsTheExportFile(unittest.TestCase):
-	"""The preview for a format must be rendered from the same bytes Export saves."""
+	"""Check the contents and byte digests of preview and export formats."""
 
 	def setUp(self):
 		frappe.set_user("Administrator")
@@ -225,14 +227,26 @@ class TestFormatPreviewIsTheExportFile(unittest.TestCase):
 			preview, export = self._pair(fmt)
 			self.assertEqual(preview["content_base64"], export["content_base64"], fmt)
 
-	def test_pdf_preview_bytes_hash_equal_export_bytes(self):
-		# WeasyPrint writes no creation date or random file ID for these
-		# documents (measured on the bench, 2026-09-30), so PDF holds too.
-		preview, export = self._pair("pdf")
-		data = base64.b64decode(preview["content_base64"])
-		self.assertTrue(data.startswith(b"%PDF"))
-		self.assertEqual(preview["sha256"], hashlib.sha256(data).hexdigest())
-		self.assertEqual(preview["sha256"], export["sha256"])
+	def test_pdf_preview_matches_export_pages_and_checksums(self):
+		# FontTools can timestamp the embedded subsets during each render.
+		# Use local fonts to make the page-level comparison reproducible.
+		with patch("huf.ai.artifacts.render.html.google_fonts_import", return_value=""):
+			preview, export = self._pair("pdf")
+
+		readers = []
+		for payload in (preview, export):
+			data = base64.b64decode(payload["content_base64"])
+			self.assertTrue(data.startswith(b"%PDF"))
+			self.assertEqual(payload["sha256"], hashlib.sha256(data).hexdigest())
+			readers.append(PdfReader(io.BytesIO(data)))
+
+		preview_pdf, export_pdf = readers
+		self.assertGreater(len(preview_pdf.pages), 0)
+		self.assertEqual(len(preview_pdf.pages), len(export_pdf.pages))
+		for preview_page, export_page in zip(preview_pdf.pages, export_pdf.pages, strict=True):
+			self.assertEqual(preview_page.mediabox, export_page.mediabox)
+			self.assertEqual(preview_page.extract_text(), export_page.extract_text())
+			self.assertEqual(preview_page.get_contents().get_data(), export_page.get_contents().get_data())
 
 	def test_rejects_unknown_format_and_empty_content(self):
 		with self.assertRaises(frappe.ValidationError):

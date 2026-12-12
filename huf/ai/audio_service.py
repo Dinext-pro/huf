@@ -6,7 +6,7 @@ Canonical backend audio service for Huf.
 
 Single home for audio upload guardrails, STT configuration resolution,
 audio transcription, and audio user-message creation. Chat endpoints
-(``huf.ai.agent_chat``), the ``transcribe_audio`` agent tool
+(``huf.ai.agent.chat``), the ``transcribe_audio`` agent tool
 (``huf.ai.sdk_tools.handle_transcribe_audio``), and the public audio API
 (``huf.ai.audio_api``) are thin wrappers around these functions.
 
@@ -21,17 +21,25 @@ Separation of concerns:
 
 import base64
 import binascii
+import io
 import mimetypes
 import os
+import re
+import tempfile
+import wave
 
 import frappe
 from frappe import _
 from frappe.utils.file_manager import save_file
 
+from huf.ai import speechkit
 from huf.ai.transaction import commit_if_background
+from huf.permissions import can_read_file
 
 # Maximum accepted size for a decoded audio upload (25 MB).
 MAX_AUDIO_FILE_SIZE = 25 * 1024 * 1024
+MAX_DICTATION_BYTES = 1024 * 1024
+MAX_DICTATION_SECONDS = 30
 
 # Extensions accepted for audio upload/transcription. webm/mp4 are
 # included because browsers record audio into those containers.
@@ -306,27 +314,37 @@ def import_local_audio(
     )
 
 
+# Provider -> default STT model. Every value whose provider is seeded must
+# resolve to a Transcription model in huf.ai.model_catalogue (enforced by
+# huf/ai/tests/test_model_catalogue_refresh.py). Google uses the
+# gemini-flash-latest alias because HUF transcribes Gemini audio through a
+# multimodal completion (MULTIMODAL_STT_PROVIDERS).
+DEFAULT_STT_MODELS = {
+    "openai": "gpt-transcribe",
+    "azure": "whisper-1",  # Azure deployments are customer-named; not catalogue-seeded
+    "groq": "groq/whisper-large-v3-turbo",
+    "mistral": "mistral/voxtral-mini-latest",
+    "elevenlabs": "elevenlabs/scribe_v2",
+    "deepgram": "deepgram/nova-3",
+    "google": "gemini/gemini-flash-latest",
+    "gemini": "gemini/gemini-flash-latest",
+    "vertex_ai": "gemini/gemini-flash-latest",
+}
+
+
 def _get_default_stt_model(provider_name: str) -> str:
     """
     Get default STT model for a provider.
     """
-    defaults = {
-        "openai": "whisper-1",
-        "azure": "whisper-1",
-        "groq": "groq/whisper-large-v3",
-        "deepgram": "deepgram/nova-2",
-        # Multimodal providers transcribe via completion with audio input
-        "google": "gemini/gemini-2.5-flash",
-        "gemini": "gemini/gemini-2.5-flash",
-        "vertex_ai": "gemini/gemini-2.5-flash",
-    }
-    return defaults.get(provider_name.lower())
+    return DEFAULT_STT_MODELS.get(provider_name.lower())
 
 
 def _find_transcription_model(provider: str) -> str:
     """
     Prefer an AI Model record flagged with the ``Transcription`` modality
-    for the given provider over the hardcoded provider default map.
+    for the given provider over the hardcoded provider default map. When the
+    provider's default STT model is among them it wins, so the choice does not
+    depend on which row was modified last.
     """
     try:
         models = frappe.get_all(
@@ -334,12 +352,19 @@ def _find_transcription_model(provider: str) -> str:
             filters={"provider": provider, "modalities": ["like", "%Transcription%"]},
             fields=["model_name"],
             order_by="modified desc",
-            limit=1,
         )
     except frappe.DoesNotExistError:
         return None
 
-    return models[0].model_name if models else None
+    models = [m.model_name for m in models]
+    if not models:
+        return None
+    default = _get_default_stt_model(provider or "") or ""
+    bare_default = default.split("/", 1)[1] if default.startswith("gemini/") else default
+    for candidate in (default, bare_default):
+        if candidate and candidate in models:
+            return candidate
+    return models[0]
 
 
 def resolve_stt_config(agent_name: str = None, model: str = None) -> dict:
@@ -362,7 +387,7 @@ def resolve_stt_config(agent_name: str = None, model: str = None) -> dict:
     if model:
         stt_provider_name = None
         search_model = model
-        if "/" in search_model:
+        if "/" in search_model and search_model != speechkit.MODEL:
             search_model = search_model.split("/")[-1]
 
         model_doc = frappe.get_all("AI Model", filters={"name": search_model}, fields=["provider"])
@@ -370,7 +395,7 @@ def resolve_stt_config(agent_name: str = None, model: str = None) -> dict:
             stt_provider_name = model_doc[0].provider
         elif "/" in model:
             provider_slug = model.split("/")[0]
-            provs = frappe.get_all("AI Provider", filters={"slug": provider_slug}, fields=["name"])
+            provs = frappe.get_all("AI Provider", filters={"provider_brand": {"gemini": "google", "vertex_ai": "google-vertex"}.get(provider_slug, provider_slug)}, fields=["name"])
             if provs:
                 stt_provider_name = provs[0].name
 
@@ -476,11 +501,8 @@ def _resolve_file_doc(file_id: str = None, file_url: str = None):
             file_name = file_url.replace("/files/", "")
             file_doc = frappe.get_doc("File", {"file_name": file_name})
 
-    if file_doc and not frappe.has_permission("File", "read", doc=file_doc):
-        frappe.throw(
-            _("Not permitted to read File {0}").format(file_doc.name),
-            frappe.PermissionError,
-        )
+    if file_doc and not can_read_file(file_doc):
+        frappe.throw(_("Not permitted to read File {0}").format(file_doc.name), frappe.PermissionError)
 
     return file_doc
 
@@ -519,6 +541,7 @@ def transcribe_audio_file(
             return {"success": False, "error": "Agent name not found in context"}
 
         agent_doc = frappe.get_doc("Agent", agent_name)
+        language = language or getattr(agent_doc, "voice_language", None) or None
 
         # Get audio file
         file_doc = None
@@ -559,13 +582,21 @@ def transcribe_audio_file(
         api_key          = stt_config["api_key"]
         provider_name    = stt_config["provider_name"]
 
-        transcribed_text = _call_stt_provider(
-            provider_name=provider_name,
-            normalized_model=normalized_model,
-            api_key=api_key,
-            file_path=file_path,
-            language=language,
-        )
+        if normalized_model == speechkit.MODEL:
+            with open(file_path, "rb") as audio_file:
+                audio = audio_file.read(MAX_DICTATION_BYTES + 1)
+            _validate_dictation_wav(audio)
+            transcribed_text = _speechkit_transcription(
+                audio, stt_config["provider_doc"], api_key, language
+            )
+        else:
+            transcribed_text = _call_stt_provider(
+                provider_name=provider_name,
+                normalized_model=normalized_model,
+                api_key=api_key,
+                file_path=file_path,
+                language=language,
+            )
         if isinstance(transcribed_text, dict):
             # Error payload from the provider call
             return transcribed_text
@@ -595,6 +626,119 @@ def transcribe_audio_file(
         return {"success": False, "error": str(e)}
 
 
+def _validate_dictation_wav(audio: bytes) -> None:
+    try:
+        with wave.open(io.BytesIO(audio), "rb") as wav:
+            if wav.getnchannels() != 1 or wav.getsampwidth() != 2:
+                frappe.throw(_("Record mono 16-bit WAV audio."))
+            frames = wav.getnframes()
+            sample_rate = wav.getframerate()
+            if not frames or sample_rate not in (8000, 16000, 24000, 32000, 44100, 48000):
+                frappe.throw(_("Record valid mono WAV audio."))
+            if frames > sample_rate * MAX_DICTATION_SECONDS or len(audio) > MAX_DICTATION_BYTES:
+                frappe.throw(_("Record up to 30 seconds of audio, up to 1 MiB."))
+            if len(wav.readframes(frames)) != frames * 2:
+                frappe.throw(_("The WAV recording is incomplete."))
+    except (wave.Error, EOFError):
+        frappe.throw(_("Record valid mono WAV audio."))
+
+
+def _speechkit_transcription(audio: bytes, provider_doc, api_key: str, language: str | None) -> str:
+    folder_id = frappe.conf.get("yandex_speechkit_folder_id")
+    if (
+        not folder_id
+        or (provider_doc.api_base_url or "").rstrip("/") != speechkit.BASE_URL
+    ):
+        frappe.throw(_("Yandex SpeechKit is not configured for this site."))
+
+    try:
+        return speechkit.recognize(audio, api_key, folder_id, language)
+    except TimeoutError:
+        frappe.throw(_("Speech recognition took too long. Try a shorter recording."))
+    except speechkit.SpeechKitError:
+        frappe.throw(_("Speech recognition is temporarily unavailable."))
+
+
+def transcribe_dictation(
+    agent_name: str,
+    filename: str,
+    b64data: str,
+    language: str | None = None,
+) -> dict:
+    """Transcribe a short WAV into a draft without creating a File or Agent Message.
+
+    The authenticated application endpoint checks access to its agent and draft
+    before calling this service.
+    """
+    if (
+        not isinstance(filename, str)
+        or len(filename) > 255
+        or _get_file_extension(filename) != "wav"
+    ):
+        frappe.throw(_("Record mono WAV audio."))
+    if not isinstance(b64data, str) or not b64data:
+        frappe.throw(_("Audio data is required."))
+    if len(b64data) > 4 * ((MAX_DICTATION_BYTES + 2) // 3) + 64:
+        frappe.throw(_("The recording exceeds 1 MiB."))
+    if language and (not isinstance(language, str) or not re.fullmatch(r"[A-Za-z]{2,3}(?:[-_][A-Za-z]{2})?", language)):
+        frappe.throw(_("The recording language is invalid."))
+
+    audio = decode_audio_base64(b64data)
+    _validate_dictation_wav(audio)
+    try:
+        config = resolve_stt_config(agent_name)
+    except (ValueError, frappe.DoesNotExistError):
+        frappe.throw(_("Speech recognition is not configured for this agent."))
+    if config["source"] != "agent_config":
+        frappe.throw(_("Select a speech recognition model for this agent."))
+
+    if config["stt_model"] == speechkit.MODEL:
+        text = _speechkit_transcription(audio, config["provider_doc"], config["api_key"], language)
+    else:
+        try:
+            with tempfile.NamedTemporaryFile(suffix=".wav") as recording:
+                recording.write(audio)
+                recording.flush()
+                text = _call_stt_provider(
+                    provider_name=config["provider_name"],
+                    normalized_model=config["stt_model"],
+                    api_key=config["api_key"],
+                    file_path=recording.name,
+                    language=language,
+                    timeout=speechkit.TIMEOUT,
+                )
+        except OSError:
+            frappe.throw(_("Could not process this recording."))
+        if not isinstance(text, str):
+            frappe.throw(_("Speech recognition is temporarily unavailable."))
+
+    text = text.strip()
+    return {"text": "" if text.lower() == "[silence]" else text}
+
+
+# Container extensions STT providers (OpenAI: flac, mp3, mp4, mpeg, mpga,
+# m4a, ogg, wav, webm) reject although the bytes are a supported container.
+# Ogg/Opus voice notes (Telegram ``.oga``) are plain Ogg, so only the upload
+# name changes; the bytes are never transcoded.
+_STT_EXTENSION_ALIASES = {"oga": "ogg", "opus": "ogg"}
+_STT_EXTENSION_MIME = {
+    "ogg": "audio/ogg", "mp3": "audio/mpeg", "m4a": "audio/mp4",
+    "mp4": "audio/mp4", "wav": "audio/wav", "webm": "audio/webm",
+    "flac": "audio/flac",
+}
+
+
+def _stt_upload_name(file_path: str) -> tuple[str, str | None]:
+    """Return (upload filename, mime) with provider-rejected extensions normalised."""
+    base = os.path.basename(file_path)
+    stem, _, ext = base.rpartition(".")
+    ext = ext.lower()
+    if not stem:
+        return base, None
+    ext = _STT_EXTENSION_ALIASES.get(ext, ext)
+    return f"{stem}.{ext}", _STT_EXTENSION_MIME.get(ext)
+
+
 def _call_stt_provider(
     *,
     provider_name: str,
@@ -602,6 +746,7 @@ def _call_stt_provider(
     api_key: str,
     file_path: str,
     language: str = None,
+    timeout: float | None = None,
 ):
     """
     Call the STT provider and return the transcript text.
@@ -613,6 +758,10 @@ def _call_stt_provider(
     Returns the transcript string, or an error dict on provider failure.
     """
     import litellm
+
+    from huf.ai.voice.language import stt_language_hint, transcription_prompt
+
+    timeout_options = {"timeout": timeout} if timeout is not None else {}
 
     if provider_name in MULTIMODAL_STT_PROVIDERS:
         with open(file_path, "rb") as audio_file:
@@ -627,6 +776,7 @@ def _call_stt_provider(
 
         base64_audio = base64.b64encode(audio_data).decode("utf-8")
         audio_format = _get_file_extension(file_path) or "mp3"
+        audio_format = _STT_EXTENSION_ALIASES.get(audio_format, audio_format)
         if audio_format == "m4a":
             audio_format = "mp4"
 
@@ -634,7 +784,7 @@ def _call_stt_provider(
             {
                 "role": "user",
                 "content": [
-                    {"type": "text", "text": "Please transcribe this audio exactly as it is spoken. Do not add any extra commentary or formatting. If there are multiple languages, transcribe them as spoken. If it is silent, just write [Silence]."},
+                    {"type": "text", "text": transcription_prompt(language)},
                     {"type": "input_audio", "input_audio": {"data": base64_audio, "format": audio_format}},
                 ],
             }
@@ -644,7 +794,8 @@ def _call_stt_provider(
             response = litellm.completion(
                 model=normalized_model,
                 messages=messages,
-                api_key=api_key,
+                      api_key=api_key,
+                **timeout_options,
             )
             return response.choices[0].message.content
         except Exception as e:
@@ -655,14 +806,19 @@ def _call_stt_provider(
         "model": normalized_model,
         "file": file_path,
         "api_key": api_key,
+        **timeout_options,
     }
 
     # Add optional parameters
-    if language:
-        transcription_params["language"] = language
+    if stt_language_hint(language):
+        transcription_params["language"] = stt_language_hint(language)
 
     with open(file_path, "rb") as audio_file:
-        transcription_params["file"] = audio_file
+        upload_name, upload_mime = _stt_upload_name(file_path)
+        if upload_mime:
+            transcription_params["file"] = (upload_name, audio_file, upload_mime)
+        else:
+            transcription_params["file"] = audio_file
         try:
             response = litellm.transcription(**transcription_params)
         except Exception as e:
