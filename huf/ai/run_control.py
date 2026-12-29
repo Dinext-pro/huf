@@ -299,7 +299,7 @@ async def iter_with_cancel_poll(stream, run_id, slice_s: float = CANCEL_POLL_SLI
 	call that is silent (thinking, stalled) is interrupted without waiting for its next chunk. The pending
 	``__anext__`` task stays active between slices. A cancellation or an expired budget closes it.
 	"""
-	from huf.ai.run_budget import reset_current_budget, set_current_budget
+	from huf.ai.run_budget import schedule_stream_item
 
 	check = cancelled or is_run_cancelled
 	it = stream.__aiter__()
@@ -314,16 +314,7 @@ async def iter_with_cancel_poll(stream, run_id, slice_s: float = CANCEL_POLL_SLI
 				if check(run_id):
 					yield CANCELLED
 					return
-				if budget is None:
-					pending = asyncio.ensure_future(it.__anext__())
-				else:
-					budget.check_deadline()
-					# Transfer the budget to the task without carrying a token across a yield.
-					token = set_current_budget(budget)
-					try:
-						pending = asyncio.ensure_future(it.__anext__())
-					finally:
-						reset_current_budget(token)
+				pending = schedule_stream_item(it, budget)
 			wait_seconds = slice_s if budget is None else max(0, min(slice_s, budget.remaining_seconds()))
 			done, _pending = await asyncio.wait({pending}, timeout=wait_seconds)
 			if not done:

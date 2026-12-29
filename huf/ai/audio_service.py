@@ -21,26 +21,22 @@ Separation of concerns:
 
 import base64
 import binascii
-import io
 import mimetypes
 import os
 import re
-import tempfile
-import wave
 
 import frappe
 from frappe import _
 from frappe.utils.file_manager import save_file
 
-from huf.ai import speechkit
 from huf.ai.conversation.audio_message_insert import insert_audio_user_message
 from huf.ai.transaction import commit_if_background
+from huf.ai.voice import speechkit
+from huf.ai.voice.dictation import transcribe_dictation, transcribe_speechkit_file
 from huf.permissions import can_read_file
 
 # Maximum accepted size for a decoded audio upload (25 MB).
 MAX_AUDIO_FILE_SIZE = 25 * 1024 * 1024
-MAX_DICTATION_BYTES = 1024 * 1024
-MAX_DICTATION_SECONDS = 30
 
 # Extensions accepted for audio upload/transcription. webm/mp4 are
 # included because browsers record audio into those containers.
@@ -575,32 +571,22 @@ def transcribe_audio_file(
             except Exception as e:
                 return {"success": False, "error": f"Error getting file path: {e!s}"}
 
-        # Determine transcription model
         try:
             stt_config = resolve_stt_config(agent_name, model=model)
         except ValueError as exc:
             return {"success": False, "error": str(exc)}
 
         normalized_model = stt_config["stt_model"]
-        api_key          = stt_config["api_key"]
-        provider_name    = stt_config["provider_name"]
+        provider_name = stt_config["provider_name"]
 
-        if normalized_model == speechkit.MODEL:
-            with open(file_path, "rb") as audio_file:
-                audio = audio_file.read(MAX_DICTATION_BYTES + 1)
-            _validate_dictation_wav(audio)
-            transcribed_text = _speechkit_transcription(
-                audio, stt_config["provider_doc"], api_key, language
-            )
-        else:
-            transcribed_text = _call_stt_provider(
-                provider_name=provider_name,
-                normalized_model=normalized_model,
-                api_key=api_key,
-                file_path=file_path,
-                language=language,
-                provider_doc=stt_config.get("provider_doc"),
-            )
+        transcribed_text = _call_stt_provider(
+            provider_name=provider_name,
+            normalized_model=normalized_model,
+            api_key=stt_config["api_key"],
+            file_path=file_path,
+            language=language,
+            provider_doc=stt_config.get("provider_doc"),
+        )
         if isinstance(transcribed_text, dict):
             # Error payload from the provider call
             return transcribed_text
@@ -628,96 +614,6 @@ def transcribe_audio_file(
     except Exception as e:
         frappe.log_error(title="Audio Transcription Service", message=f"Audio transcription error: {e!s}")
         return {"success": False, "error": str(e)}
-
-
-def _validate_dictation_wav(audio: bytes) -> None:
-    try:
-        with wave.open(io.BytesIO(audio), "rb") as wav:
-            if wav.getnchannels() != 1 or wav.getsampwidth() != 2:
-                frappe.throw(_("Record mono 16-bit WAV audio."))
-            frames = wav.getnframes()
-            sample_rate = wav.getframerate()
-            if not frames or sample_rate not in (8000, 16000, 24000, 32000, 44100, 48000):
-                frappe.throw(_("Record valid mono WAV audio."))
-            if frames > sample_rate * MAX_DICTATION_SECONDS or len(audio) > MAX_DICTATION_BYTES:
-                frappe.throw(_("Record up to 30 seconds of audio, up to 1 MiB."))
-            if len(wav.readframes(frames)) != frames * 2:
-                frappe.throw(_("The WAV recording is incomplete."))
-    except (wave.Error, EOFError):
-        frappe.throw(_("Record valid mono WAV audio."))
-
-
-def _speechkit_transcription(
-    audio: bytes, provider_doc, api_key: str, language: str | None, *, timeout: float = speechkit.TIMEOUT
-) -> str:
-    folder_id = frappe.conf.get("yandex_speechkit_folder_id")
-    if not folder_id or (provider_doc.api_base_url or "").rstrip("/") != speechkit.BASE_URL:
-        frappe.throw(_("Yandex SpeechKit is not configured for this site."))
-
-    try:
-        return speechkit.recognize(audio, api_key, folder_id, language, timeout=timeout)
-    except TimeoutError:
-        frappe.throw(_("Speech recognition took too long. Try a shorter recording."))
-    except speechkit.SpeechKitError:
-        frappe.throw(_("Speech recognition is temporarily unavailable."))
-
-
-def transcribe_dictation(
-    agent_name: str,
-    filename: str,
-    b64data: str,
-    language: str | None = None,
-) -> dict:
-    """Transcribe a short WAV into a draft without creating a File or Agent Message.
-
-    The authenticated application endpoint checks access to its agent and draft
-    before calling this service.
-    """
-    if (
-        not isinstance(filename, str)
-        or len(filename) > 255
-        or _get_file_extension(filename) != "wav"
-    ):
-        frappe.throw(_("Record mono WAV audio."))
-    if not isinstance(b64data, str) or not b64data:
-        frappe.throw(_("Audio data is required."))
-    if len(b64data) > 4 * ((MAX_DICTATION_BYTES + 2) // 3) + 64:
-        frappe.throw(_("The recording exceeds 1 MiB."))
-    if language and (not isinstance(language, str) or not re.fullmatch(r"[A-Za-z]{2,3}(?:[-_][A-Za-z]{2})?", language)):
-        frappe.throw(_("The recording language is invalid."))
-
-    audio = decode_audio_base64(b64data)
-    _validate_dictation_wav(audio)
-    try:
-        config = resolve_stt_config(agent_name)
-    except (ValueError, frappe.DoesNotExistError):
-        frappe.throw(_("Speech recognition is not configured for this agent."))
-    if config["source"] != "agent_config":
-        frappe.throw(_("Select a speech recognition model for this agent."))
-
-    if config["stt_model"] == speechkit.MODEL:
-        text = _speechkit_transcription(audio, config["provider_doc"], config["api_key"], language)
-    else:
-        try:
-            with tempfile.NamedTemporaryFile(suffix=".wav") as recording:
-                recording.write(audio)
-                recording.flush()
-                text = _call_stt_provider(
-                    provider_name=config["provider_name"],
-                    normalized_model=config["stt_model"],
-                    api_key=config["api_key"],
-                    file_path=recording.name,
-                    language=language,
-                    timeout=speechkit.TIMEOUT,
-                    provider_doc=config.get("provider_doc"),
-                )
-        except OSError:
-            frappe.throw(_("Could not process this recording."))
-        if not isinstance(text, str):
-            frappe.throw(_("Speech recognition is temporarily unavailable."))
-
-    text = text.strip()
-    return {"text": "" if text.lower() == "[silence]" else text}
 
 
 # Container extensions STT providers (OpenAI: flac, mp3, mp4, mpeg, mpga,
@@ -762,6 +658,8 @@ def _call_stt_provider(
 
     Returns the transcript string, or an error dict on provider failure.
     """
+    if normalized_model == speechkit.MODEL:
+        return transcribe_speechkit_file(file_path, provider_doc, api_key, language)
     import litellm
 
     from huf.ai.voice.language import stt_language_hint, transcription_prompt

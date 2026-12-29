@@ -1191,18 +1191,14 @@ def _copy_piecewise(value, path):
 
 
 def _isolate_frappe_local():
-    """Detach Frappe's context before initializing a new worker connection."""
-    import frappe
+    """Detach the copied context before opening the worker connection."""
+    from frappe import local, release_local
 
-    session = getattr(frappe.local, "session", None)
-    flags = getattr(frappe.local, "flags", None)
-    frappe.release_local(frappe.local)
-
-    # Preserve the caller identity and flags for code that reads them before init.
-    if session is not None:
-        frappe.local.session = _copy_local_value(session, "session")
-    if flags is not None:
-        frappe.local.flags = _copy_local_value(flags, "flags")
+    snapshot = {key: getattr(local, key, None) for key in ("session", "flags")}
+    release_local(local)
+    for key, value in snapshot.items():
+        if value is not None:
+            setattr(local, key, _copy_local_value(value, key))
 
 
 def _run_async_safely(coro):

@@ -1,5 +1,6 @@
 """Run budget primitives for deadline, depth, and spend cap enforcement."""
 
+import asyncio
 from contextvars import ContextVar, Token
 from datetime import datetime, timedelta
 import json
@@ -433,3 +434,15 @@ def tool_result_error(result):
     if result.get("ok") is False and str(result.get("status") or "").lower() in ("failed", "error"):
         return str(msg or f"Procedure ended with status {result.get('status')}.")
     return None
+
+
+def schedule_stream_item(iterator, budget: RunBudget | None):
+    """Pass the budget to the next chunk's task without retaining a context token across a yield."""
+    if budget is None:
+        return asyncio.ensure_future(iterator.__anext__())
+    budget.check_deadline()
+    token = set_current_budget(budget)
+    try:
+        return asyncio.ensure_future(iterator.__anext__())
+    finally:
+        reset_current_budget(token)

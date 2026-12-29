@@ -11,6 +11,7 @@ import frappe
 from frappe import _
 
 from huf.ai import audio_service, speechkit
+from huf.ai.voice.dictation import _speechkit_transcription
 
 _RECORDING_FORMATS = {
 	".aac": "aac",
@@ -62,7 +63,7 @@ def transcribe_voice_recording(
 			source.write_bytes(audio)
 			_normalize_recording(source, normalized, container)
 			if config["stt_model"] == speechkit.MODEL:
-				text = audio_service._speechkit_transcription(
+				text = _speechkit_transcription(
 					normalized.read_bytes(),
 					config["provider_doc"],
 					config["api_key"],

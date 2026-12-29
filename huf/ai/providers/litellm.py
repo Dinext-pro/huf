@@ -28,6 +28,7 @@ import litellm
 from litellm import APIError, BadRequestError, ContextWindowExceededError, InternalServerError, RateLimitError
 from litellm.utils import trim_messages
 from huf.ai.resilience import provider as resilience
+from huf.ai.resilience.provider import _compute_rate_limit_backoff_delay, _extract_retry_after_seconds
 from huf.ai.providers.stream_usage import completion_retrying_timeout, drain_trailing_usage
 from huf.ai import run_delivery
 from huf.ai.conversation_manager import repair_message_sequence
@@ -303,38 +304,6 @@ async def _litellm_completion_with_retry(*, _huf_budget=None, **completion_kwarg
 _RATE_LIMIT_MAX_ATTEMPTS = 5  # default; site config huf_llm_retry_max_attempts (1..8) overrides
 _RATE_LIMIT_BASE_DELAY_SECONDS = 1
 _RATE_LIMIT_MAX_DELAY_SECONDS = 60
-
-
-def _extract_retry_after_seconds(exc: Exception) -> float | None:
-    """Best-effort extraction of a Retry-After header from a litellm exception.
-
-    litellm's RateLimitError (and other provider exceptions) may carry the
-    underlying HTTP response as `.response` (httpx.Response-like, with a
-    `.headers` mapping), or occasionally expose `.headers` directly. Header
-    names are matched case-insensitively since `Retry-After` casing is not
-    guaranteed to survive whatever wrapper litellm/the SDK used.
-    """
-    for holder in (getattr(exc, "response", None), exc):
-        headers = getattr(holder, "headers", None) if holder is not None else None
-        if not headers:
-            continue
-        try:
-            for key in ("Retry-After", "retry-after"):
-                value = headers.get(key)
-                if value is not None:
-                    return resilience.parse_retry_after(value)
-        except (AttributeError, TypeError, ValueError):
-            continue
-    return None
-
-
-def _compute_rate_limit_backoff_delay(attempt: int, exc: Exception) -> float:
-    """Delay (seconds) before retry `attempt` (0-indexed) after `exc`.
-
-    Honors a `Retry-After` header (never sleeping less than it) when present; otherwise
-    doubles from 1s, capped at 60s. Jittered by default (see `resilience.backoff_delay`).
-    """
-    return resilience.backoff_delay(attempt, _extract_retry_after_seconds(exc))
 
 
 async def _retry_after_rate_limit_or_5xx(completion_kwargs: dict, first_exc: Exception):

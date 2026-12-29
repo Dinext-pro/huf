@@ -16,7 +16,7 @@ import time  # noqa: F401 (tests patch tool_confirmation.time.sleep)
 import frappe
 
 from huf.ai.api_support import require_permission
-from huf.ai.conversation_access import check_conversation_access
+from huf.ai.conversation_access import can_access_conversation, check_conversation_access
 from huf.ai.tool_confirmation.hashing import (  # noqa: F401 (re-exported)
 	_hmac_key,
 	args_hash,
@@ -256,12 +256,8 @@ def get_pending(conversation=None):
 	confirmations = []
 	for name in names:
 		doc = frappe.get_doc(DOCTYPE, name)
-		if not conversation:
-			try:
-				check_conversation_access(doc.conversation)
-			except frappe.PermissionError:
-				continue
-		confirmations.append(_serialize(doc))
+		if conversation or can_access_conversation(doc.conversation):
+			confirmations.append(_serialize(doc))
 	return {"confirmations": confirmations}
 
 

@@ -262,3 +262,35 @@ def record_stream_failure(opened: bool, provider, model, exc) -> None:
 
 		kind = classify_status(status, "")
 	record_failure(provider, model, kind)
+
+
+def _extract_retry_after_seconds(exc: Exception) -> float | None:
+    """Best-effort extraction of a Retry-After header from a litellm exception.
+
+    litellm's RateLimitError (and other provider exceptions) may carry the
+    underlying HTTP response as `.response` (httpx.Response-like, with a
+    `.headers` mapping), or occasionally expose `.headers` directly. Header
+    names are matched case-insensitively since `Retry-After` casing is not
+    guaranteed to survive whatever wrapper litellm/the SDK used.
+    """
+    for holder in (getattr(exc, "response", None), exc):
+        headers = getattr(holder, "headers", None) if holder is not None else None
+        if not headers:
+            continue
+        try:
+            for key in ("Retry-After", "retry-after"):
+                value = headers.get(key)
+                if value is not None:
+                    return parse_retry_after(value)
+        except (AttributeError, TypeError, ValueError):
+            continue
+    return None
+
+
+def _compute_rate_limit_backoff_delay(attempt: int, exc: Exception) -> float:
+    """Delay (seconds) before retry `attempt` (0-indexed) after `exc`.
+
+    Honors a `Retry-After` header (never sleeping less than it) when present; otherwise
+    doubles from 1s, capped at 60s. Jittered by default (see `resilience.backoff_delay`).
+    """
+    return backoff_delay(attempt, _extract_retry_after_seconds(exc))

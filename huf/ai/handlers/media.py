@@ -620,8 +620,7 @@ def _generate_speech_bytes(
         if api_base:
             params["api_base"] = api_base
         _apply_provider_headers(params, provider_doc)
-    response = litellm.speech(**params)
-    return response.content, response_format
+    return litellm.speech(**params).content, response_format
 
 
 def _resolve_tts_config(
