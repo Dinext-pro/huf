@@ -52,7 +52,8 @@
   "auto_sync_interval",
   "last_sync",
   "tools",
-  "available_tools"
+  "available_tools",
+  "managed_by_credential"
  ],
  "fields": [
   {
@@ -154,7 +155,7 @@
    "fieldname": "oauth_status",
    "fieldtype": "Select",
    "label": "OAuth Status",
-   "options": "Not Connected\nConnected\nToken Expired",
+   "options": "Not Connected\nConnected\nToken Expired\nReauthorization Required",
    "read_only": 1
   },
   {
@@ -376,6 +377,15 @@
    "fieldtype": "Int",
    "label": "Sync Interval (Hours)",
    "mandatory_depends_on": "eval:doc.enable_auto_sync"
+  },
+  {
+   "fieldname": "managed_by_credential",
+   "fieldtype": "Link",
+   "label": "Managed By Credential",
+   "options": "Remote Credential",
+   "read_only": 1,
+   "hidden": 1,
+   "no_copy": 1
   }
  ],
  "index_web_pages_for_search": 1,
@@ -406,6 +416,15 @@
    "read": 1,
    "report": 1,
    "role": "Huf Manager",
+   "share": 1
+  },
+  {
+   "email": 1,
+   "export": 1,
+   "print": 1,
+   "read": 1,
+   "report": 1,
+   "role": "Huf Admin",
    "share": 1
   },
   {

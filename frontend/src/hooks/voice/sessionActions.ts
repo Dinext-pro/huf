@@ -16,6 +16,8 @@ interface LitellmRealtimeStartSessionResult {
   engine: 'litellm_realtime';
   session_id: string;
   sidecar_ws_path: string;
+  sidecar_ws_base_path?: string;
+  sidecar_token?: string;
   conversation_id?: string;
 }
 

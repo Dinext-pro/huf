@@ -65,6 +65,11 @@ def _make_agent_doc(**overrides):
 
 class TestQueueFirstRuns(unittest.TestCase):
     def setUp(self):
+        # Chat gates need a real Agent; these tests use mock agents.
+        for target in ("assert_chat_enabled_for", "_stored_conversation_model"):
+            patcher = patch("huf.ai.agent.chat." + target, new=MagicMock(return_value=None))
+            patcher.start()
+            self.addCleanup(patcher.stop)
         self.agent_doc = _make_agent_doc()
 
         self.conversation = MagicMock()
@@ -603,7 +608,8 @@ class TestQueueFirstRuns(unittest.TestCase):
     @patch("huf.ai.prompt_resolver.resolve_prompt")
     @patch("huf.ai.agent.scheduler.frappe")
     @patch("huf.ai.agent.scheduler.run_agent_sync")
-    def test_scheduler_submits_queued_run(self, mock_run, mock_frappe, mock_resolve_prompt, mock_runtime_is_new):
+    @patch("huf.ai.agent.scheduler.enqueue_job")
+    def test_scheduler_submits_queued_run(self, mock_enqueue_job, mock_run, mock_frappe, mock_resolve_prompt, mock_runtime_is_new):
         """Legacy scheduler (site pins automation_trigger_runtime to "legacy"):
         scheduled triggers are background workers; they hand runs to the queue."""
         mock_frappe.session.user = "Administrator"
@@ -641,9 +647,10 @@ class TestQueueFirstRuns(unittest.TestCase):
 
         # The scheduler tick only enqueues the worker job; it does not run the agent itself.
         mock_run.assert_not_called()
-        mock_frappe.enqueue.assert_called_once()
+        mock_enqueue_job.assert_called_once()
+        self.assertEqual(mock_enqueue_job.call_args.args[0], "automation")
         self.assertEqual(
-            mock_frappe.enqueue.call_args.args[0], "huf.ai.agent.scheduler.execute_scheduled_agent"
+            mock_enqueue_job.call_args.args[1], "huf.ai.agent.scheduler.execute_scheduled_agent"
         )
 
         # The worker job then hands the run to the queue (no synchronous "now").
@@ -1044,8 +1051,9 @@ class TestQueueFirstRuns(unittest.TestCase):
 
         _run_queued_agent(conversation_id="CONV-TEST-0001")
 
-        mock_heartbeat_cls.assert_called_once_with(
-            _conversation_lock_key("CONV-TEST-0001")
+        mock_heartbeat_cls.assert_called_once()
+        self.assertEqual(
+            mock_heartbeat_cls.call_args.args[0], _conversation_lock_key("CONV-TEST-0001")
         )
         heartbeat_instance.start.assert_called_once()
         heartbeat_instance.stop.assert_called_once()

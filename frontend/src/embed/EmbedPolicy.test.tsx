@@ -117,12 +117,17 @@ describe('embed policy for an app-owned flow', () => {
     await open();
     expect(screen.getByTestId('embed-toolbar')).toBeTruthy();
     expect(screen.getByTestId('flow-save')).toBeTruthy();
-    expect(screen.getByTestId('flow-run').textContent).toContain('Test (no messages sent)');
+    expect(screen.getByTestId('flow-run').textContent).toContain('Rehearsal (no messages sent)');
     expect(screen.getByTestId('embed-approvals-open')).toBeTruthy();
     for (const id of ['flow-publish', 'flow-unpublish', 'flow-settings']) expect(screen.queryByTestId(id)).toBeNull();
     expect(screen.queryByText(/publish|settings/i)).toBeNull();
     // can_write follows the policy, not a Huf role.
     expect(postMessage.mock.calls.find(([m]) => m.type === 'guest.loaded')?.[0].payload.can_write).toBe(true);
+  });
+
+  it('leaves the flow name to the host page, so the toolbar has the whole row', async () => {
+    await open();
+    expect(screen.queryByTestId('flow-name')).toBeNull();
   });
 
   it('has no keyboard or palette path to publish or settings', async () => {

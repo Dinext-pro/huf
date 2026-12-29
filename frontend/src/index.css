@@ -33,8 +33,9 @@
     /* Text & lines */
     --ink:        #1D1D1F;
     --ink-soft:   #2A2F36;
-    --steel:      #6E6E73;
-    --steel-soft: #98989D;
+    --steel:      #5E5E63;
+    --steel-soft: #6A6A6F;
+    --steel-soft-ink: #68686D; /* AA text step of steel-soft: 4.5:1+ on paper, panel, row hover and selected */
     --line:       #ECECF0;
     --line-marketing: #ECECF0;
     --line-dark:  #343A42;
@@ -42,6 +43,16 @@
     /* Signal */
     --signal:     #7A5AF0;
     --signal-ink: #5B3FC4;
+
+    /* Chart series (generative UI charts) */
+    --chart-1: #8884d8;
+    --chart-2: #82ca9d;
+    --chart-3: #ffc658;
+    --chart-4: #ff7300;
+    --chart-5: #00C49F;
+    --chart-6: #FF8042;
+    --chart-7: #0088FE;
+    --chart-8: #FFBB28;
     --good:       #1C7C54;
     --good-tint:  #E8F5EE;
     --destructive-tint: #FDECEA;
@@ -126,7 +137,7 @@
     --chat-row-r:        7px;
     --chat-header-h:     40px;
     --chat-footer-h:     44px;
-    --chat-turn-gap:     32px;
+    --chat-turn-gap:     22px;
     --chat-measure:      620px;
     --chat-wide:         720px;
     --chat-row-hover:    #F0F0F4;
@@ -134,6 +145,10 @@
     --chat-bubble:       #F0F0F4;
     --chat-bubble-r:     12px;
     --chat-send-r:       8px;
+    --chat-text-ui:      13px;
+    --chat-text-title:   17px;
+    --chat-text-tag:     10px;
+    --chat-text-glyph:   9px;
 
     /* Typography */
     --display: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Helvetica Neue', Helvetica, Arial, sans-serif;
@@ -226,6 +241,7 @@
     --ink-soft:   #2A2F36;
     --steel:      #5A636F;
     --steel-soft: #8A929C;
+    --steel-soft-ink: #5A636F; /* AA text step of steel-soft (4.5:1+) */
     --line:       #DEE1D9;
     --line-marketing: #C7CCC0;
     --line-dark:  #343A42;
@@ -260,7 +276,8 @@
     --ink:        #F5F5F7;
     --ink-soft:   #D1D1D6;
     --steel:      #98989D;
-    --steel-soft: #636366;
+    --steel-soft: #8A8A8F;
+    --steel-soft-ink: #A4A4A9; /* AA text step of steel-soft: 4.5:1+ on paper, panel, row hover and selected */
     --line:       #38383A;
     --line-marketing: #38383A;
     --line-dark:  #545458;
@@ -274,7 +291,7 @@
        (destructive/good buttons), not foreground-on-page-background — in
        dark mode var(--paper) resolves to black, which would be invisible on
        a red/orange fill. */
-    --destructive-foreground: #FFFFFF;
+    --destructive-foreground: #1D1D1F; /* was #FFFFFF: 3.4:1 on #FF453A; dark text is 4.9:1 */
     --warning:      #FFB020;
     --warning-tint: #3A2E0A;
     /* Fixed dark text, not var(--paper): light theme's --warning (#8A5A00)
@@ -296,16 +313,17 @@
     --panel:      #FFFCF3;
     --ink:        #1C1608;
     --ink-soft:   #3D3520;
-    --steel:      #8A7A4A;
+    --steel:      #6B5E32; /* was #8A7A4A (3.4:1); 5.2:1 on --paper-deep */
     --steel-soft: #B3A278;
+    --steel-soft-ink: #5C5C61; /* AA text step of steel-soft (4.5:1+) */
     --line:       #F0DFA8;
     --line-marketing: #E8D9A8;
     --line-dark:  #5A4F32;
     --signal:     #FF5A1F;
-    --signal-ink: #D6440F;
-    --good:       #2E9A4E;
+    --signal-ink: #B83A0A; /* was #D6440F (3.6:1); 4.65:1 on --paper-deep */
+    --good:       #1A6F33; /* was #2E9A4E (3.3:1) */
     --destructive-tint: #FFF0E6;
-    --destructive: #C0392B;
+    --destructive: #A82F22;
     --destructive-foreground: var(--paper);
     /* One step darker than this theme's --paper-deep (#F5E6C0), matching
        the default theme's relationship between --paper-deep and its own
@@ -320,16 +338,17 @@
     --panel:      #FFF8F4;
     --ink:        #241511;
     --ink-soft:   #4A3029;
-    --steel:      #9C6A55;
+    --steel:      #7A4F3C; /* was #9C6A55 (3.3:1); 5.1:1 on --paper-deep */
     --steel-soft: #C79A85;
+    --steel-soft-ink: #5C5C61; /* AA text step of steel-soft (4.5:1+) */
     --line:       #F0C9B4;
     --line-marketing: #ECC9B4;
     --line-dark:  #6B4A3B;
     --signal:     #E8531F;
-    --signal-ink: #BC3E0F;
-    --good:       #4E8F5C;
+    --signal-ink: #A5330A; /* was #BC3E0F (4.0:1) */
+    --good:       #2A6A3A; /* was #4E8F5C (3.2:1) */
     --destructive-tint: #FCECE6;
-    --destructive: #C0392B;
+    --destructive: #A82F22;
     --destructive-foreground: var(--paper);
     /* One step darker than this theme's --paper-deep (#F5D6C5), matching
        the default theme's relationship between --paper-deep and its own
@@ -346,8 +365,9 @@
     --panel:      #FFFFFF;
     --ink:        #1D1D1F;
     --ink-soft:   #2A2F36;
-    --steel:      #6E6E73;
-    --steel-soft: #98989D;
+    --steel:      #5E5E63;
+    --steel-soft: #6A6A6F;
+    --steel-soft-ink: #68686D; /* AA text step of steel-soft: 4.5:1+ on paper, panel, row hover and selected */
     --line:       #ECECF0;
     --line-marketing: #ECECF0;
     --line-dark:  #343A42;
@@ -674,4 +694,14 @@ body:has([role="dialog"][data-state="open"].inset-y-0.right-0) [data-sonner-toas
 }
 .react-flow .react-flow__attribution a {
   color: var(--muted-foreground);
+}
+
+/* Embedded editor: a visible focus ring on every focusable element (canvas nodes, edges, controls, rail, links),
+   at low specificity so a component's own ring still wins. Keyboard focus never goes unmarked inside the frame. */
+:where([data-testid='embed-flow-editor']) :where(a, button, input, select, textarea, summary, [tabindex], [role='button'], [role='tab'], [role='menuitem']):focus-visible,
+:where([data-testid='embed-flow-editor']) .react-flow__node:focus-visible,
+:where([data-testid='embed-flow-editor']) .react-flow__edge:focus-visible .react-flow__edge-path,
+:where([data-testid='embed-flow-editor']) .react-flow__controls-button:focus-visible {
+  outline: 2px solid var(--ring);
+  outline-offset: 2px;
 }

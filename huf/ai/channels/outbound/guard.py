@@ -51,13 +51,6 @@ from typing import Any
 
 import frappe
 
-try:
-	from frappe.utils.local import _contextvar
-except ModuleNotFoundError as error:
-	if error.name != "frappe.utils.local":
-		raise
-	_contextvar = None
-
 from huf.ai.channels.outbound import guard_steps
 from huf.ai.flow.support import reason_codes
 
@@ -190,17 +183,17 @@ def _timeout(override: float | None) -> float:
 def _run_step(name: str, step: Step, request: dict, seconds: float) -> str | None:
 	"""None when the step allows, else the block reason."""
 	outcome: dict[str, Any] = {}
-	db = _StepDB.wrap(getattr(frappe.local, "db", None))
+	local_state = dict(frappe.local)
+	db = _StepDB.wrap(local_state.get("db"))
+	if db is not None:
+		local_state["db"] = db
 
 	def call() -> None:
 		try:
-			if db:
-				# a private copy of frappe.local, so only this thread sees the wrapped connection
-				if _contextvar is None:
-					# Frappe 15 uses Werkzeug Local, which copies its state on assignment.
-					frappe.local.db = db
-				else:
-					_contextvar.set({**_contextvar.get(), "db": db})
+			# Detach the copied context before installing the worker's local state.
+			frappe.release_local(frappe.local)
+			for key, value in local_state.items():
+				setattr(frappe.local, key, value)
 			outcome["verdict"] = step(request)
 		except BaseException as error:  # noqa: BLE001 - a thread would otherwise swallow it and report nothing
 			outcome["error"] = type(error).__name__

@@ -33,6 +33,7 @@ from frappe import _
 from frappe.utils.file_manager import save_file
 
 from huf.ai import speechkit
+from huf.ai.conversation.audio_message_insert import insert_audio_user_message
 from huf.ai.transaction import commit_if_background
 from huf.permissions import can_read_file
 
@@ -414,7 +415,7 @@ def resolve_stt_config(agent_name: str = None, model: str = None) -> dict:
             raise ValueError(f"API key is not configured for provider '{provider_doc.provider_name}'.")
 
         provider_name = provider_doc.provider_name.lower()
-        normalized = _normalize_model_name(model, stt_provider_name)
+        normalized = _normalize_model_name(model, stt_provider_name, brand=provider_doc.get("provider_brand"))
         return {
             "stt_model":     normalized,
             "api_key":       api_key,
@@ -439,7 +440,9 @@ def resolve_stt_config(agent_name: str = None, model: str = None) -> dict:
                 raise ValueError(f"API key is not configured for STT provider '{stt_provider_doc.provider_name}'.")
 
             provider_name = stt_provider_doc.provider_name.lower()
-            normalized = _normalize_model_name(stt_model_doc.model_name, stt_model_doc.provider)
+            normalized = _normalize_model_name(
+                stt_model_doc.model_name, stt_model_doc.provider, brand=stt_provider_doc.get("provider_brand")
+            )
             return {
                 "stt_model":     normalized,
                 "api_key":       api_key,
@@ -468,7 +471,7 @@ def resolve_stt_config(agent_name: str = None, model: str = None) -> dict:
             "Set Agent.stt_model or add an AI Model with the Transcription modality."
         )
 
-    normalized = _normalize_model_name(stt_model, agent_doc.provider)
+    normalized = _normalize_model_name(stt_model, agent_doc.provider, brand=provider_doc.get("provider_brand"))
     return {
         "stt_model":     normalized,
         "api_key":       api_key,
@@ -596,6 +599,7 @@ def transcribe_audio_file(
                 api_key=api_key,
                 file_path=file_path,
                 language=language,
+                provider_doc=stt_config.get("provider_doc"),
             )
         if isinstance(transcribed_text, dict):
             # Error payload from the provider call
@@ -705,6 +709,7 @@ def transcribe_dictation(
                     file_path=recording.name,
                     language=language,
                     timeout=speechkit.TIMEOUT,
+                    provider_doc=config.get("provider_doc"),
                 )
         except OSError:
             frappe.throw(_("Could not process this recording."))
@@ -746,6 +751,7 @@ def _call_stt_provider(
     file_path: str,
     language: str = None,
     timeout: float | None = None,
+    provider_doc=None,
 ):
     """
     Call the STT provider and return the transcript text.
@@ -812,6 +818,14 @@ def _call_stt_provider(
     if stt_language_hint(language):
         transcription_params["language"] = stt_language_hint(language)
 
+    # A custom API Base URL / extra headers on the provider (OpenAI-compatible gateways).
+    if provider_doc is not None:
+        from huf.ai.providers.litellm import _apply_provider_headers, _resolve_api_base
+        _stt_base = _resolve_api_base(provider_doc)
+        if _stt_base:
+            transcription_params["api_base"] = _stt_base
+        _apply_provider_headers(transcription_params, provider_doc)
+
     with open(file_path, "rb") as audio_file:
         upload_name, upload_mime = _stt_upload_name(file_path)
         if upload_mime:
@@ -871,18 +885,7 @@ def create_audio_user_message(
 
     agent_doc = frappe.get_doc("Agent", agent_name) if agent_name else None
 
-    # Get conversation_index
-    last_index = frappe.db.sql(
-        """
-        SELECT MAX(conversation_index) as last_index
-        FROM `tabAgent Message`
-        WHERE conversation = %s
-        """,
-        (conversation_id,),
-        as_dict=1,
-    )
-
-    conversation_index = (last_index[0].last_index if last_index and last_index[0].last_index is not None else 0) + 1
+    conversation_index = 0
 
     # Create or Update Agent Message
     if message_id and frappe.db.exists("Agent Message", message_id):
@@ -900,35 +903,16 @@ def create_audio_user_message(
             message_doc.agent_run = agent_run_id
         message_doc.save()
     else:
-        message_doc = frappe.get_doc({
-            "doctype": "Agent Message",
-            "conversation": conversation_id,
-            "role": "user",
-            "content": transcript,
-            "kind": "Audio",
-            "agent": agent_name,
-            "provider": agent_doc.provider if agent_doc else None,
-            "model": agent_doc.model if agent_doc else None,
-            "agent_run": agent_run_id,
-            "conversation_index": conversation_index,
-            "is_agent_message": 0,
-            "user": frappe.session.user,
-        })
-        if stt_model_link:
-            message_doc.stt_model = stt_model_link
-        if message_status:
-            message_doc.status = message_status
-        if file_doc and file_doc.file_url:
-            message_doc.voice_message = file_doc.file_url
-        # Audio user messages are created during agent/chat execution.
-        # Authenticated users require Agent Message create permission;
-        # Guest agents rely on the system-level bypass.
-        if frappe.session.user == "Guest":
-            message_doc.insert(ignore_permissions=True)
-        else:
-            if not frappe.has_permission("Agent Message", "create", doc=message_doc):
-                frappe.throw(_("Not permitted to create Agent Message"), frappe.PermissionError)
-            message_doc.insert()
+        message_doc, conversation_index = insert_audio_user_message(
+            conversation_id=conversation_id,
+            transcript=transcript,
+            agent_name=agent_name,
+            agent_doc=agent_doc,
+            agent_run_id=agent_run_id,
+            stt_model_link=stt_model_link,
+            message_status=message_status,
+            file_doc=file_doc,
+        )
 
     # Check if file is already attached to this message
     if file_doc and message_doc:

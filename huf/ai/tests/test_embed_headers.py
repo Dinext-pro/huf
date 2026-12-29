@@ -71,6 +71,17 @@ class TestEmbedHeaders(IntegrationTestCase):
 			["https://site.example.com", "https://app.example.com", "https://b.example.com:8443"],
 		)
 
+	def test_https_host_name_upgrades_only_its_own_host(self):
+		frappe.conf[KEY] = ["'self'"]
+		frappe.conf["host_name"] = "https://site.example.com"
+		try:
+			own = self._open(headers={"Host": "site.example.com"})
+			other = self._open(headers={"Host": "localhost:8120"})
+		finally:
+			frappe.conf.pop("host_name", None)
+		self.assertEqual(own["huf_embed"]["allowed_origins"], ["https://site.example.com"])
+		self.assertEqual(other["huf_embed"]["allowed_origins"], ["http://localhost:8120"])
+
 	def test_invalid_entries_are_dropped(self):
 		frappe.conf[KEY] = [
 			"*",
@@ -131,7 +142,10 @@ class TestEmbedHeaders(IntegrationTestCase):
 		frappe.set_user("Guest")
 		with self.assertRaises(page.EmbedNotPermitted) as raised:
 			self._open()
-		response = handle_exception(raised.exception, "huf", "/huf/embed/flow/missing-flow", 200)
+		# The error page includes the website bundle; a bench built with --skip-assets (CI) has no assets.json and
+		# get_assets_json() returns None, so the page cannot render. The bundle paths are irrelevant here.
+		with patch("frappe.utils.get_assets_json", return_value={}):
+			response = handle_exception(raised.exception, "huf", "/huf/embed/flow/missing-flow", 200)
 		self.assertEqual(response.status_code, 403)
 		self.assertEqual(self._policy(), "frame-ancestors 'none'")
 		body = response.get_data(as_text=True)

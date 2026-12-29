@@ -107,7 +107,9 @@ class RemoteBase(unittest.TestCase):
 
 	@staticmethod
 	def _ensure_model(provider):
-		existing = frappe.db.get_value("AI Model", {"provider": provider}, "name")
+		from huf.huf.doctype.ai_model.ai_model import get_first_non_decision_model
+
+		existing = get_first_non_decision_model(provider)
 		if existing:
 			return existing
 		doc = frappe.get_doc(
@@ -168,6 +170,7 @@ class RemoteBase(unittest.TestCase):
 			"provider": self.provider,
 			"model": self.model,
 			"allow_all_users": 1,
+			"allow_chat": 1,
 			"persist_conversation": 1,
 			"agent_tool": [{"tool": n} for n in self.tool_rows],
 		}

@@ -17,13 +17,14 @@ HUF is a complete, self-hosted AI layer built on open standards. It gives teams 
 
 > **Note:** HUF is under active development.
 
-## What's new in beta.11
+## What's new in beta.13
 
-- **Flow:** Wait and control steps, per-member state, and steps registered by other apps. `Flow Run` is now `Agent Flow Run` (breaking, hard cut).
-- **WhatsApp:** Flows API, phone number tier and quality, richer status callbacks, BSUID-safe senders, PII masking and media hardening.
-- **Chat and knowledge:** stop responses, voice in history, CSV knowledge uploads and many fixes.
+- **DeskAI:** chat history and New chat, live build status with guidance while it works, plan-first approval, richer answers and result cards, floating, docked and full screen layouts with an element picker.
+- **DeskAI authoring:** Studio page authoring, approval modes (Ask every time, Auto-apply drafts, Auto-apply drafts and publishing) with Undo, and an ERPNext setup playbook.
+- **Apps and WhatsApp:** apps can choose the assistant, approve actions and grant template and broadcast authoring; WhatsApp broadcast and failover guards, FLOW buttons and template performance.
+- **Embed and MCP:** the flow builder embed works behind a TLS proxy, and MCP gets optional OAuth passwords and a per-server SSE event limit.
 
-Upgrade with `bench migrate`. Full notes: [v1.0.0-beta.11](./docs/releases/v1.0.0-beta.11.md).
+Upgrade with `bench migrate` and `bench build --app huf`. Full notes: [v1.0.0-beta.13](./docs/releases/v1.0.0-beta.13.md).
 
 ---
 
@@ -229,6 +230,26 @@ Connect agents to external software and services:
 - **Managed Credentials** — Encrypted per-service credential management with OAuth support
 - **Integration Services & Recipients** — Map integration tools and notifications to specific users or teams
 
+#### MCP SSE event size
+
+HUF defaults to 5 MiB (5,242,880 bytes) per Streamable HTTP SSE event with MCP SDK 2.3.0 or later.
+
+To set a different limit for one server, add `huf_mcp_sse_event_limits` to the site's
+`site_config.json`. Use the exact MCP Server document name as the key.
+
+This example gives `Large Catalog` an 8 MiB limit.
+
+```json
+{
+  "huf_mcp_sse_event_limits": {
+    "Large Catalog": 8388608
+  }
+}
+```
+
+The override accepts whole numbers from 1 MiB to 16 MiB in bytes. Earlier MCP SDKs and legacy SSE use their SDK limits.
+See the [MCP transport documentation](./docs/architecture/mcp.md#large-streamable-http-events).
+
 ### Models & Providers
 
 [![AI providers](./docs/screenshots/settings/01-providers.png)](./docs/features/README.md)
@@ -248,12 +269,12 @@ HUF routes all chat/completion inference through [LiteLLM](https://docs.litellm.
 Version constraints in `pyproject.toml`:
 
 ```toml
-litellm>=1.74.7,!=1.82.7,!=1.82.8,<1.83.8
+litellm>=1.74.7,!=1.82.7,!=1.82.8,<1.113
 ```
 
 - `>=1.74.7` ensures providers such as **Moonshot AI** are present in LiteLLM’s provider registry.
 - `!=1.82.7,!=1.82.8` excludes the compromised PyPI releases from March 2026.
-- `<1.83.8` caps the version because LiteLLM `1.83.8+` restricts installs to Python `<3.14`, and `1.90+` builds the `litellm-rust` extension with PyO3 that currently only supports up to Python 3.13. Frappe v16 requires Python 3.14, so newer LiteLLM releases cannot be installed cleanly until LiteLLM ships Python 3.14-compatible wheels ([upstream issue](https://github.com/BerriAI/litellm/issues/33116)).
+- `<1.113` is the ceiling. It must include Frappe v16's exact pin (`litellm==1.103.2`), so raise it when Frappe raises its pin. LiteLLM 1.103.2 supports Python `>=3.10,<3.15` and 1.112.0 supports `<3.16`, and ships prebuilt cp310-abi3 wheels (verified on Linux x86_64).
 
 Regional or self-hosted endpoints can be configured via the **API Base URL** field on any AI Provider, including hosted providers such as Moonshot China (`https://api.moonshot.cn/v1`).
 
@@ -367,7 +388,7 @@ bench restart
 
 HUF was affected as a downstream consumer. We responded immediately:
 
-- Blocked both compromised versions in our dependency constraints (`litellm>=1.74.7,!=1.82.7,!=1.82.8,<1.83.8`)
+- Blocked both compromised versions in our dependency constraints (`litellm>=1.74.7,!=1.82.7,!=1.82.8,<1.113`)
 - Added install-time detection in `huf/install.py` — if a compromised version is already present in your environment, HUF will surface a critical alert on startup
 
 If you are running either of those LiteLLM versions, upgrade immediately.
@@ -380,7 +401,9 @@ Upstream incident thread: https://github.com/BerriAI/litellm/issues/24518
 
 - [**Full Documentation**](https://docs.huf.ai/) — Guides, tutorials, and API reference
 - [**Feature guides**](./docs/features/README.md) — Knowledge, Agents, Tables, Flows, WhatsApp, with screenshots
-- [**Release notes: v1.0.0-beta.11**](./docs/releases/v1.0.0-beta.11.md)
+- [**Release notes: v1.0.0-beta.13**](./docs/releases/v1.0.0-beta.13.md)
+- [Release notes: v1.0.0-beta.12](./docs/releases/v1.0.0-beta.12.md)
+- [Release notes: v1.0.0-beta.11](./docs/releases/v1.0.0-beta.11.md)
 - [Release notes: v1.0.0-beta.10](./docs/releases/v1.0.0-beta.10.md)
 - [Release notes: v1.0.0-beta.9](./docs/releases/v1.0.0-beta.9.md)
 - [Release notes: v1.0.0-beta.8](./docs/releases/v1.0.0-beta.8.md)

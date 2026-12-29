@@ -30,7 +30,7 @@ import frappe
 from frappe import _
 from frappe.utils import now_datetime
 
-from huf.ai.flow.testrun.gate import agent_tool_gate
+from huf.ai.mcp_support.call_gate import gate_mcp_call
 from huf.ai.mcp_support.errors import (
     _extract_retry_after_seconds,
     _format_mcp_error,
@@ -39,6 +39,11 @@ from huf.ai.mcp_support.errors import (
     _is_retryable_status,
     _is_timeout_error,
 )
+from huf.ai.mcp_support import scope_selection as _scopes
+from huf.ai.mcp_support.sync_helpers import MCPToolError, call_mcp_tool_sync, extract_tool_payload  # noqa: F401
+from huf.ai.mcp_support.transport import streamable_http_options
+from huf.ai.remote_site import managed_calls
+from huf.ai.remote_site.managed_reports import _audit_code_report, _remote_site_verify, _run_managed_report  # noqa: F401
 from huf.ai.transaction import commit_if_background
 
 if TYPE_CHECKING:
@@ -122,12 +127,17 @@ def create_mcp_tools(agent_doc, mcp_server_names: list[str] = None) -> list[Func
             
             if not mcp_server.enabled:
                 continue
-            
+
+            remote_binding, server_ok = managed_calls.managed_binding(agent_doc, mcp_server)
+            if not server_ok:
+                continue
+
             # Iterate through enabled tools in child table
             for tool_row in mcp_server.tools:
                 if not tool_row.enabled:
                     continue
-                    
+                if (force_approval := managed_calls.force_approval_for(remote_binding, tool_row.tool_name)) is None:
+                    continue
                 # Reconstruct tool definition from child table
                 try:
                     parameters = json.loads(tool_row.parameters) if tool_row.parameters else {}
@@ -140,11 +150,13 @@ def create_mcp_tools(agent_doc, mcp_server_names: list[str] = None) -> list[Func
                     "parameters": parameters,
                     "requires_approval": bool(getattr(tool_row, "requires_approval", 0)),
                 }
-                
-                tool = _create_mcp_function_tool(mcp_server, tool_def, seen_tool_names)
+                tool = _create_mcp_function_tool(mcp_server, tool_def, seen_tool_names, force_approval, agent_doc)
                 if tool:
                     tools.append(tool)
-                    
+
+            if remote_binding is not None and (report := managed_calls.report_tool(mcp_server, agent_doc, seen_tool_names)):
+                tools.append(report)
+
         except Exception as e:
             frappe.log_error(
                 message=f"Error loading MCP tools from {mcp_link.mcp_server}: {str(e)}\n\n{frappe.get_traceback()}",
@@ -222,9 +234,9 @@ def mark_mcp_result_untrusted(result: Any) -> Any:
 
 
 MCP_APPROVAL_REQUIRED_MESSAGE = (
-    "Tool '{tool}' on MCP server '{server}' is marked 'Requires Approval' and was not run. "
-    "Either turn off 'Requires Approval' for this tool on the MCP Server, or call it from a "
-    "flow tool.call node with 'approved' set, placed after a human.approval step."
+    "Tool '{tool}' on MCP server '{server}' is marked 'Requires Approval' and was not run. A flow or background call has no chat "
+    "user to ask. In a flow, put a human.approval step before this tool.call node and turn on the node's 'approved' option; "
+    "otherwise turn off 'Requires Approval' for this tool on the MCP Server. (In an agent chat or API run the call is parked.)"
 )
 
 
@@ -282,7 +294,7 @@ def find_unique_mcp_server_for_tool(tool_name: str) -> str | None:
     return next(iter(parents)) if len(parents) == 1 else None
 
 
-def _create_mcp_function_tool(mcp_server, tool_def: dict, seen_names: set[str] | None = None) -> FunctionTool:
+def _create_mcp_function_tool(mcp_server, tool_def: dict, seen_names=None, force_approval=False, agent_doc=None) -> FunctionTool:
     """
     Create a FunctionTool wrapper for an MCP tool.
 
@@ -312,6 +324,7 @@ def _create_mcp_function_tool(mcp_server, tool_def: dict, seen_names: set[str] |
 
         if not tool_name:
             return None
+        description = managed_calls.managed_description(mcp_server, tool_name, description)
         
         # Apply namespace prefix if configured
         display_name = tool_name
@@ -330,15 +343,9 @@ def _create_mcp_function_tool(mcp_server, tool_def: dict, seen_names: set[str] |
                     ctx = None
                 
                 args_dict = json.loads(args_json or "{}")
-                if (simulated := agent_tool_gate(original_tool_name, args_dict, ctx)) is not None:
-                    return simulated  # a test run never calls an MCP tool that could send or change something
-                result = await execute_mcp_tool(
-                    server_name=server_name,
-                    tool_name=original_tool_name,
-                    arguments=args_dict
-                )
-
-                return json.dumps(mark_mcp_result_untrusted(result), default=str)
+                if (held := gate_mcp_call(server_name, original_tool_name, args_dict, ctx)) is not None:
+                    return held
+                return await managed_calls.run_tool_call(mcp_server, agent_doc, force_approval, original_tool_name, args_dict, ctx)
                 
             except Exception as e:
                 frappe.log_error(
@@ -376,6 +383,7 @@ async def execute_mcp_tool(
     tool_name: str,
     arguments: dict,
     approved: bool = False,
+    agent=None,  # the calling agent document; required for managed remote-site servers
 ) -> Any:
     """
     Execute a tool call on an MCP server and return the result.
@@ -388,20 +396,29 @@ async def execute_mcp_tool(
         arguments: Arguments to pass to the tool
         approved: Set only by a caller that already holds a human approval (a flow
             tool node marked ``approved``). Tools marked Requires Approval are
-            refused unless this is true.
+            refused unless this is true. Never lifts the call_method gate of a remote-site server.
     Returns:
         The result from the MCP tool execution
     """
     try:
         if not frappe.has_permission("MCP Server", "read", server_name):
-            return {"error": f"Permission denied: You do not have access to MCP Server {server_name}", "success": False}
+            return managed_calls.denied(agent, server_name)
 
         mcp_server = frappe.get_doc("MCP Server", server_name)
-        
-        return await _execute_mcp_tool_via_sdk(
-            mcp_server, tool_name, arguments, approved=approved
-        )
-            
+
+        if refused := managed_calls.managed_refusal(mcp_server, agent, tool_name, approved, arguments):
+            return refused
+
+        from huf.ai.observability.redact import content_hash
+        from huf.ai.observability.spans import recorded_span
+
+        attrs = {"server": server_name, "tool": tool_name, "approved": bool(approved),
+                 "args_len": len(str(arguments or "")), "args_hash": content_hash(arguments or "")}
+        with recorded_span("mcp_call", f"mcp.{tool_name}", attrs) as span:
+            result = await managed_calls.execute_managed(mcp_server, tool_name, agent, arguments, approved)
+            if isinstance(result, dict) and (result.get("error") or result.get("success") is False):
+                span.set_status("error")
+            return result
     except Exception as e:
         frappe.log_error(
             message=f"Error executing MCP tool {tool_name} on {server_name}: {str(e)}\n\n{frappe.get_traceback()}",
@@ -411,6 +428,7 @@ async def execute_mcp_tool(
 
 
 from typing import Callable, Any
+
 
 # Bounded exponential backoff parameters for 429 / 5xx retries.
 _MCP_RETRY_MAX_ATTEMPTS = 5
@@ -427,11 +445,11 @@ _NEEDS_OAUTH_MESSAGE = (
 
 def _probe_unauthorized(mcp_server, headers) -> bool:
     """POST a bare initialize to the endpoint and report whether it answers 401."""
-    import requests
+    from huf.ai.mcp_support.oauth_security import safe_request
 
     try:
-        response = requests.post(
-            mcp_server.server_url,
+        response = safe_request(
+            "POST", mcp_server.server_url,
             headers=headers,
             json={
                 "jsonrpc": "2.0",
@@ -482,17 +500,18 @@ async def execute_with_mcp_session(
             unauthorized = mcp_server.auth_type == "oauth" and await _is_unauthorized_error(
                 e, mcp_server, headers
             )
+            managed_calls.raise_if_bad_key(e, mcp_server)
             if unauthorized and "Authorization" not in headers:
-                # Never signed in: nothing to refresh. Say so plainly.
-                raise Exception(_NEEDS_OAUTH_MESSAGE)
+                raise Exception(_NEEDS_OAUTH_MESSAGE)  # never signed in: nothing to refresh
+            asked = _scopes.insufficient_scope(e) if mcp_server.auth_type == "oauth" else None
+            if asked is not None:  # 403 step-up: ask for re-authorization, never retry
+                raise Exception(_scopes.request_reauthorization(mcp_server, asked, bool(frappe.has_permission("MCP Server", "read", mcp_server.name))))
 
-            # If it's a 401 and we use OAuth, refresh the token and retry once.
-            if unauthorized:
+            if unauthorized:  # 401 with OAuth: refresh the token and retry once
                 from huf.ai.mcp_oauth import refresh_oauth_token
                 try:
                     refresh_oauth_token(mcp_server.name)
-                    # Rebuild headers with fresh token and drop any pooled session
-                    # created with the stale token so the retry opens a fresh one.
+                    # Fresh token; drop the pooled session built with the stale one.
                     headers = _build_mcp_headers(mcp_server)
                     _evict_pooled_session(mcp_server.name)
                     return await _do_execute_mcp_session(mcp_server, headers, operation)
@@ -557,12 +576,13 @@ def _mcp_http_module():
 
 async def _open_mcp_session(mcp_server, headers, stack: AsyncExitStack):
     """Open a transport + ClientSession, registering both with `stack` for cleanup."""
-    import httpx
     from mcp.client.session import ClientSession
 
     url = mcp_server.server_url
     transport_type = getattr(mcp_server, "transport_type", "http").lower()
     timeout_sec = float(mcp_server.timeout_seconds or 30.0)
+
+    managed_calls.refuse_sse(mcp_server, transport_type)
 
     if transport_type == "sse":
         from mcp.client.sse import sse_client
@@ -574,14 +594,11 @@ async def _open_mcp_session(mcp_server, headers, stack: AsyncExitStack):
         # mcp>=2 builds on httpx2 and yields a 2-tuple of streams; mcp<2 uses
         # httpx and yields (read, write, get_session_id). openai-agents pulls
         # mcp in unpinned, so a fresh install may get either.
-        _httpx_impl = _mcp_http_module()
-        client = _httpx_impl.AsyncClient(
-            headers=headers,
-            timeout=_httpx_impl.Timeout(timeout_sec, read=timeout_sec)
-        )
+        options = streamable_http_options(mcp_server.name, streamable_http_client)
+        client = managed_calls.http_client(mcp_server, url, _mcp_http_module(), headers, timeout_sec)
         await stack.enter_async_context(client)
         streams = await stack.enter_async_context(
-            streamable_http_client(url, http_client=client)
+            streamable_http_client(url, http_client=client, **options)
         )
 
     read_stream, write_stream = streams[0], streams[1]
@@ -793,10 +810,17 @@ def sync_mcp_server_tools(server_name: str) -> dict:
         mcp_server.save(ignore_permissions=True)
         commit_if_background()
         
+        # Tools an agent cannot run until an admin clears "Requires Approval": the caller shows them
+        # instead of leaving the first agent run to hit the block.
+        gated = [
+            row.tool_name for row in mcp_server.tools
+            if getattr(row, "enabled", 1) and getattr(row, "requires_approval", 0)
+        ]
         return {
             "success": True,
             "tool_count": len(tools),
-            "tools": [t.get("function", t).get("name", "unknown") for t in tools]
+            "tools": [t.get("function", t).get("name", "unknown") for t in tools],
+            "requires_approval": gated,
         }
         
     except Exception as e:
@@ -857,8 +881,11 @@ def test_mcp_connection(server_name: str) -> dict:
     Returns:
         dict: Result with success status
     """
+    managed_calls.require_test_access(server_name)
     try:
         mcp_server = frappe.get_doc("MCP Server", server_name)
+        if refused := managed_calls.connection_refusal(mcp_server):
+            return refused
         if not mcp_server.server_url:
             return {"success": False, "error": "Server URL is not set"}
 

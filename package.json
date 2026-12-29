@@ -3,14 +3,14 @@
     "type": "module",
     "name": "huf",
     "version": "0.0.1",
-    "description": "Messaging Application",
-    "main": "index.js",
+    "description": "Open-source AI infrastructure for any app: multi-agent solutions, deterministic workflows and self-hosted data control.",
     "scripts": {
       "dev": "cd frontend && yarn dev",
       "install": "npm run install-frontend",
       "install-frontend": "npm --prefix frontend ci --include=dev",
       "build": "yarn build-frontend",
       "build-frontend": "npm run install-frontend && npm --prefix frontend run build",
+      "build-embed": "npm --prefix frontend run build:embed",
       "postinstall": "npm --prefix frontend run build"
     }
 }

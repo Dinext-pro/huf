@@ -6,6 +6,12 @@ export type AIProvider = {
   is_local_llm?: number;
   /** Base URL for local endpoints, e.g. http://host.docker.internal:11434 */
   api_base_url?: string;
+  /** How this provider is accessed: API, Local Endpoint, or Subscription CLI. */
+  provider_mode?: 'API' | 'Local Endpoint' | 'Subscription CLI';
+  /** Billing method: API, Subscription, Local, or Unknown. */
+  billing_mode?: 'API' | 'Subscription' | 'Local' | 'Unknown';
+  /** Linked Subscription Runtime, set when provider_mode is 'Subscription CLI'. */
+  subscription_runtime?: string;
 };
 
 export type AIModel = {
@@ -14,9 +20,11 @@ export type AIModel = {
   provider: string;
   modalities?: string;
   use_custom_pricing?: number;
+  price_source?: PriceSource;
   input_cost_per_1m_tokens?: number | null;
   output_cost_per_1m_tokens?: number | null;
   cached_input_cost_per_1m_tokens?: number | null;
+  cached_input_write_cost_per_1m_tokens?: number | null;
   supports_reasoning?: number;
   reasoning_config_override?: string;
   disable_ask_user?: number;
@@ -174,7 +182,7 @@ export type AgentRun = {
   agent: string;
   prompt: string;
   response?: string;
-  status: "Started" | "Queued" | "Success" | "Failed";
+  status: "Started" | "Queued" | "Success" | "Failed" | "Waiting Authentication";
   error_message?: string;
   input_tokens?: number;
   output_tokens?: number;
@@ -196,6 +204,8 @@ export interface AgentPermissionRoleRow {
 export interface AgentKnowledgeRow {
   name?: string;
   knowledge_source: string;
+  /** 0 = linked but turned off (the agent does not use it). Missing means on. */
+  enabled?: 0 | 1;
   mode: 'Mandatory' | 'Optional';
   priority: number;
   max_chunks: number;
@@ -362,4 +372,74 @@ export interface AgentDoc {
     username?: string;
     enabled?: 0 | 1 | boolean;
   }>;
+
+  // Allowed model overrides for routing
+  allowed_models?: Array<{
+    name?: string;
+    provider?: string;
+    model?: string;
+    enable_auto_routing?: 0 | 1;
+    routing_description?: string | null;
+    priority?: number | null;
+  }>;
+
+  // Decision Runtime bindings
+  decision_bindings?: Array<{
+    name?: string;
+    surface: string;
+    policy: string;
+    mode: 'Off' | 'Shadow' | 'Advise' | 'Enforce';
+    latency_budget_ms?: number;
+    priority?: number;
+    enabled?: 0 | 1;
+  }>;
 }
+
+export type EffectivePricingRates = {
+  input: number | null;
+  output: number | null;
+  cache_read: number | null;
+  cache_write: number | null;
+};
+
+/** A price list choice usable at every level (Agent Settings default, provider, model). */
+export type GlobalPriceSource = 'Automatic' | 'genai-prices' | 'models.dev' | 'LiteLLM';
+/** AI Provider price source: a list choice, or follow the global default. */
+export type ProviderPriceSource = 'Use global default' | GlobalPriceSource;
+/** AI Model price source: a list choice, Custom rates, or follow the provider. */
+export type PriceSource = 'Use provider default' | GlobalPriceSource | 'Custom';
+export type PriceSourceLevel = 'model' | 'provider' | 'global';
+
+export type EffectivePricing = {
+  source: 'custom' | 'genai_prices' | 'models_dev' | 'litellm' | 'local_no_pricing' | 'none';
+  rates: EffectivePricingRates;
+  litellm_rates: EffectivePricingRates | null;
+  price_source?: PriceSource;
+  /** The list choice in force after global, provider and model settings are combined. */
+  effective_price_source?: PriceSource;
+  price_source_level?: PriceSourceLevel;
+  price_source_provider?: string | null;
+  price_source_inherited?: string;
+  custom_rates?: EffectivePricingRates | null;
+  genai_rates?: EffectivePricingRates | null;
+  /** True when the genai-prices list was not synced in the last 14 days (or never). */
+  genai_stale?: boolean;
+  genai_synced_at?: string | null;
+  genai_tiered?: boolean;
+  /** Input-token count above which the higher tier rate applies; null when unknown. */
+  genai_tier_threshold?: number | null;
+  genai_status?: string | null;
+  modelsdev_rates?: EffectivePricingRates | null;
+  modelsdev_stale?: boolean;
+  modelsdev_synced_at?: string | null;
+  modelsdev_status?: string | null;
+  pricing_version?: string | null;
+  litellm_version?: string | null;
+  custom_overrides_litellm: boolean;
+  /** How the active price was chosen, e.g. "Automatic -> genai-prices (fresh)". */
+  resolution_path?: string | null;
+  /** When the list behind the active price was last synced. */
+  synced_at?: string | null;
+  /** Negotiated discount that would apply to new runs of this model. */
+  discount_rule?: { type?: string; percent?: number | null; rule_ref?: string | null; level?: string | null } | null;
+};

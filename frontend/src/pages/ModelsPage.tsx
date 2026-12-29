@@ -1,4 +1,5 @@
 import { useResourceAccess } from '@/hooks/permissions/useResourceAccess';
+import { decisionDeploymentActions, isDecisionOnly, modalityFilter, parseModalityBadges } from '@/utils/modelModality';
 import { Cpu, Settings, Loader2, DollarSign, Trash2 } from 'lucide-react';
 import { Button } from '../components/ui/button';
 import {
@@ -53,20 +54,17 @@ import { MultiSelectCombobox } from '../components/ui/multi-select-combobox';
 import { linkRoutes } from '../lib/link-routes';
 import { useSaveShortcut } from '@/hooks/useSaveShortcut';
 import { getFrappeErrorMessage } from '@/lib/frappe-error';
+import { ModelPricingSection, type PricingFormValues } from '@/components/settings/ModelPricingSection';
 import { ModelsHeaderActions } from '@/components/ModelsHeaderActions';
 
 interface ModelsPageProps {
   addModelKey?: number;
 }
 
-interface ModelFormData {
+interface ModelFormData extends PricingFormValues {
   model_name: string;
   provider: string;
   modalities: string[];
-  use_custom_pricing: boolean;
-  input_cost_per_1m_tokens: string;
-  output_cost_per_1m_tokens: string;
-  cached_input_cost_per_1m_tokens: string;
   disable_ask_user: boolean;
   disable_rich_elements: boolean;
   disable_document_artifacts: boolean;
@@ -76,19 +74,15 @@ const emptyFormData: ModelFormData = {
   model_name: '',
   provider: '',
   modalities: [],
-  use_custom_pricing: false,
+  price_source: 'Use provider default',
   input_cost_per_1m_tokens: '',
   output_cost_per_1m_tokens: '',
   cached_input_cost_per_1m_tokens: '',
+  cached_input_write_cost_per_1m_tokens: '',
   disable_ask_user: false,
   disable_rich_elements: false,
   disable_document_artifacts: false,
 };
-
-function parseModalityBadges(modalities?: string): string[] {
-  if (!modalities?.trim()) return ['Text'];
-  return modalities.split(',').map((m) => m.trim()).filter(Boolean);
-}
 
 function formatPricingSummary(model: AIModel): string | null {
   if (model.use_custom_pricing !== 1) return null;
@@ -132,7 +126,7 @@ export function ModelsPage({ addModelKey }: ModelsPageProps) {
     reset,
     error,
   } = useInfiniteScroll<
-    { provider?: string; page?: number; limit?: number; start?: number; search?: string },
+    { provider?: string; modality?: string; page?: number; limit?: number; start?: number; search?: string },
     AIModel
   >({
     fetchFn: async (params) => {
@@ -142,6 +136,7 @@ export function ModelsPage({ addModelKey }: ModelsPageProps) {
         start: params.start,
         search: params.search,
         provider: params.provider && params.provider !== 'all' ? params.provider : undefined,
+        modality: params.modality && params.modality !== 'all' ? params.modality : undefined,
       });
 
       if (Array.isArray(response)) {
@@ -218,14 +213,18 @@ export function ModelsPage({ addModelKey }: ModelsPageProps) {
         modalities: details.modalities
           ? details.modalities.split(',').map((m) => m.trim()).filter(Boolean)
           : [],
-        use_custom_pricing: details.use_custom_pricing === 1,
+        price_source: details.use_custom_pricing === 1 ? 'Custom' : details.price_source || 'Use provider default',
         input_cost_per_1m_tokens:
           details.input_cost_per_1m_tokens != null ? String(details.input_cost_per_1m_tokens) : '',
         output_cost_per_1m_tokens:
           details.output_cost_per_1m_tokens != null ? String(details.output_cost_per_1m_tokens) : '',
         cached_input_cost_per_1m_tokens:
-          details.cached_input_cost_per_1m_tokens != null
+          details.cached_input_cost_per_1m_tokens // 0 = not set (billed at input rate)
             ? String(details.cached_input_cost_per_1m_tokens)
+            : '',
+        cached_input_write_cost_per_1m_tokens:
+          details.cached_input_write_cost_per_1m_tokens
+            ? String(details.cached_input_write_cost_per_1m_tokens)
             : '',
         disable_ask_user: details.disable_ask_user === 1,
         disable_rich_elements: details.disable_rich_elements === 1,
@@ -282,22 +281,27 @@ export function ModelsPage({ addModelKey }: ModelsPageProps) {
       model_name: formData.model_name.trim(),
       provider: formData.provider,
       modalities: formData.modalities.join(','),
-      use_custom_pricing: formData.use_custom_pricing ? 1 : 0,
+      price_source: formData.price_source,
+      use_custom_pricing: formData.price_source === 'Custom' ? 1 : 0,
       disable_ask_user: formData.disable_ask_user ? 1 : 0,
       disable_rich_elements: formData.disable_rich_elements ? 1 : 0,
       disable_document_artifacts: formData.disable_document_artifacts ? 1 : 0,
     };
 
-    if (formData.use_custom_pricing) {
-      payload.input_cost_per_1m_tokens = formData.input_cost_per_1m_tokens
-        ? parseFloat(formData.input_cost_per_1m_tokens)
-        : 0;
-      payload.output_cost_per_1m_tokens = formData.output_cost_per_1m_tokens
-        ? parseFloat(formData.output_cost_per_1m_tokens)
-        : 0;
-      payload.cached_input_cost_per_1m_tokens = formData.cached_input_cost_per_1m_tokens
-        ? parseFloat(formData.cached_input_cost_per_1m_tokens)
-        : 0;
+    if (formData.price_source === 'Custom') {
+      const parseRate = (raw: string): number | null => {
+        const trimmed = raw.trim();
+        if (!trimmed) return null;
+        const value = parseFloat(trimmed);
+        return Number.isFinite(value) ? value : null;
+      };
+      payload.input_cost_per_1m_tokens = parseRate(formData.input_cost_per_1m_tokens) ?? 0;
+      payload.output_cost_per_1m_tokens = parseRate(formData.output_cost_per_1m_tokens) ?? 0;
+      // Blank cache rates are stored empty so they are billed at the input rate; 0 is treated the same as blank.
+      payload.cached_input_cost_per_1m_tokens = parseRate(formData.cached_input_cost_per_1m_tokens);
+      payload.cached_input_write_cost_per_1m_tokens = parseRate(
+        formData.cached_input_write_cost_per_1m_tokens,
+      );
     }
 
     return payload;
@@ -359,7 +363,7 @@ export function ModelsPage({ addModelKey }: ModelsPageProps) {
     }
   };
 
-  const isFiltered = !!search || (filters.provider && filters.provider !== 'all');
+  const isFiltered = !!search || (filters.provider && filters.provider !== 'all') || (filters.modality && filters.modality !== 'all');
 
   return (
     <PageFrame
@@ -380,6 +384,7 @@ export function ModelsPage({ addModelKey }: ModelsPageProps) {
               ],
               onChange: (value) => setFilter('provider', value),
             },
+            modalityFilter(filters.modality, modalityOptions, (value) => setFilter('modality', value)),
           ]}
         />
       }
@@ -407,6 +412,7 @@ export function ModelsPage({ addModelKey }: ModelsPageProps) {
                 onClick: () => {
                   setSearch('');
                   setFilter('provider', 'all');
+                  setFilter('modality', 'all');
                 },
               }}
             />
@@ -423,6 +429,7 @@ export function ModelsPage({ addModelKey }: ModelsPageProps) {
         renderItem={(model) => {
           const pricingSummary = formatPricingSummary(model);
           const modalities = parseModalityBadges(model.modalities);
+          const decisionOnly = isDecisionOnly(model.modalities);
 
           return (
             <ItemCard
@@ -436,7 +443,7 @@ export function ModelsPage({ addModelKey }: ModelsPageProps) {
               ]}
               badges={modalities.map((modality) => ({
                 label: modality,
-                variant: 'secondary' as const,
+                variant: decisionOnly && modality === 'Decision' ? ('success' as const) : ('secondary' as const),
               }))}
               actions={[
                 {
@@ -445,6 +452,7 @@ export function ModelsPage({ addModelKey }: ModelsPageProps) {
                   onClick: () => handleConfigure(model),
                   variant: 'ghost',
                 },
+                ...decisionDeploymentActions(decisionOnly),
               ]}
               menuActions={access.canDelete ? [
                 {
@@ -543,82 +551,12 @@ export function ModelsPage({ addModelKey }: ModelsPageProps) {
                 </p>
               </div>
 
-              <div className="border-t pt-4 space-y-4">
-                <p className="text-xs text-steel-soft">
-                  Enable custom prices to override LiteLLM&apos;s automatic pricing lookup. When disabled, LiteLLM&apos;s built-in price table is used as fallback. Values are in USD per 1 million tokens.
-                </p>
-                <div className="flex items-center justify-between">
-                  <div className="space-y-0.5">
-                    <Label htmlFor="use_custom_pricing">Enable custom pricing</Label>
-                    <p className="text-xs text-steel-soft">
-                      Check this to activate the custom prices below. When unchecked, LiteLLM&apos;s automatic pricing is used regardless of what is entered below.
-                    </p>
-                  </div>
-                  <Switch
-                    id="use_custom_pricing"
-                    checked={formData.use_custom_pricing}
-                    onCheckedChange={(checked) =>
-                      setFormData({ ...formData, use_custom_pricing: checked })
-                    }
-                  />
-                </div>
-
-                {formData.use_custom_pricing && (
-                  <div className="space-y-3">
-                    <div className="space-y-2">
-                      <Label htmlFor="input_cost">Input cost per 1M tokens (USD)</Label>
-                      <p className="text-xs text-steel-soft">
-                        Cost in USD per 1 million prompt/input tokens. E.g. enter 2.50 for $2.50 per 1M tokens. Enter 0 for free/self-hosted models.
-                      </p>
-                      <Input
-                        id="input_cost"
-                        type="number"
-                        min="0"
-                        step="0.00000001"
-                        placeholder="e.g. 2.50"
-                        value={formData.input_cost_per_1m_tokens}
-                        onChange={(e) =>
-                          setFormData({ ...formData, input_cost_per_1m_tokens: e.target.value })
-                        }
-                      />
-                    </div>
-                    <div className="space-y-2">
-                      <Label htmlFor="output_cost">Output cost per 1M tokens (USD)</Label>
-                      <p className="text-xs text-steel-soft">
-                        Cost in USD per 1 million completion/output tokens. E.g. enter 10.00 for $10.00 per 1M tokens.
-                      </p>
-                      <Input
-                        id="output_cost"
-                        type="number"
-                        min="0"
-                        step="0.00000001"
-                        placeholder="e.g. 10.00"
-                        value={formData.output_cost_per_1m_tokens}
-                        onChange={(e) =>
-                          setFormData({ ...formData, output_cost_per_1m_tokens: e.target.value })
-                        }
-                      />
-                    </div>
-                    <div className="space-y-2">
-                      <Label htmlFor="cached_input_cost">Cached Input Cost per 1M Tokens (USD)</Label>
-                      <p className="text-xs text-steel-soft">
-                        Optional. Cost for prompt cache reads (cache hits) in USD per 1M tokens. E.g. Anthropic charges $0.30/1M for cache reads vs $3.00/1M for regular input. Leave as 0 if not applicable.
-                      </p>
-                      <Input
-                        id="cached_input_cost"
-                        type="number"
-                        min="0"
-                        step="0.00000001"
-                        placeholder="Optional, e.g. 0.30"
-                        value={formData.cached_input_cost_per_1m_tokens}
-                        onChange={(e) =>
-                          setFormData({ ...formData, cached_input_cost_per_1m_tokens: e.target.value })
-                        }
-                      />
-                    </div>
-                  </div>
-                )}
-              </div>
+              <ModelPricingSection
+                values={formData}
+                onChange={(patch) => setFormData((prev) => ({ ...prev, ...patch }))}
+                editedModelName={isEditing ? selectedModel?.name : undefined}
+                provider={formData.provider}
+              />
 
               <div className="border-t pt-4 space-y-4">
                 <div>

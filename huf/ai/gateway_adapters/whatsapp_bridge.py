@@ -28,15 +28,16 @@ from datetime import datetime, timedelta, timezone
 from typing import Any
 from urllib.parse import quote, urljoin, urlparse
 
-import frappe
 import frappe.utils
 
-from huf.ai.whatsapp import outbound_policy as policy, pre_send, template_plain
+from huf.ai.whatsapp import outbound_policy as policy, pre_send
+from huf.ai.whatsapp.support import template_plain
 from huf.ai.gateway_adapters.whatsapp_parts.bridge_utils import _button_sig, _clean_reason, _parse_ts
-from huf.ai.gateway_adapters import whatsapp_messages as wm
 from huf.ai.gateway_adapters.whatsapp_parts.message_status_order import message_status_regresses
-from huf.ai.gateway_adapters import whatsapp_templates as wt
-from huf.ai.gateway_adapters.whatsapp_template_parts import carousel as wt_carousel, send_params as wt_send_params
+from huf.ai.gateway_adapters import whatsapp_messages as wm, whatsapp_templates as wt
+from .whatsapp_parts.whatsapp_bridge_links import _link_mime_ok
+from .whatsapp_parts.whatsapp_bridge_template_rows import SYNC_FIELDS, _local_header_type, _local_template, _parse_meta_components, _refresh_local_components, _write_buttons
+from huf.ai.gateway_adapters.whatsapp_template_parts import carousel as wt_carousel, limited_offer as wt_lto, send_params as wt_send_params
 from huf.ai.gateway_adapters.whatsapp_parts import header_upload
 
 GRAPH_HOST = "https://graph.facebook.com"
@@ -278,6 +279,49 @@ def run_bound_send():
 
 def _may_bypass(trusted: bool) -> bool:
 	return bool(trusted) or _run_bound.get()
+
+
+_trusted_read_gateway: contextvars.ContextVar = contextvars.ContextVar("huf_whatsapp_trusted_read_gateway", default=None)
+
+
+@contextmanager
+def trusted_read(gateway_name: str):
+	"""Server-side scope (never whitelisted) for an app that already authorised the caller with its own roles: READ checks on
+	``gateway_name`` and its WhatsApp account pass without a Huf doctype grant. It never changes the session user and never
+	skips a write, create or send check. The caller masks numbers itself (Huf leaves recipient numbers unmasked here)."""
+	token = _trusted_read_gateway.set(str(gateway_name or "") or None)
+	try:
+		yield
+	finally:
+		_trusted_read_gateway.reset(token)
+
+
+def _template_manager() -> bool:
+	"""The session user holds ``whatsapp.templates.manage`` (create and edit only; never sync, delete or send).
+	Administrator is covered by the doctype permission, never by this path."""
+	if frappe.session.user == "Administrator":
+		return False
+	try:
+		from huf.permissions import has_capability
+
+		return bool(has_capability(frappe.session.user, "whatsapp.templates.manage"))
+	except Exception:
+		return False
+
+
+def trusted_read_gateway() -> str | None:
+	"""The gateway of the active trusted_read scope, or None."""
+	return _trusted_read_gateway.get()
+
+
+def _trusted_read_account() -> str | None:
+	gateway = _trusted_read_gateway.get()
+	if not gateway:
+		return None
+	try:
+		return frappe.db.get_value("Gateway", gateway, "whatsapp_account") or None
+	except Exception:
+		return None
 
 
 def _refuse_if_disconnected(acct: dict[str, Any]) -> None:
@@ -813,6 +857,7 @@ def _template_row(docname: str) -> dict[str, Any] | None:
 	row["parameter_format"] = extra.get("parameter_format") or ""
 	row["header_format"] = extra.get("header_format") or ""
 	row["carousel_cards"] = wt_carousel.carousel_cards(extra.get("components_json"))
+	row["limited_time_offer"] = wt_lto.definition(extra.get("components_json"))
 	return row
 
 
@@ -956,6 +1001,7 @@ def _send_view(tpl: dict[str, Any]) -> dict[str, Any]:
 		"header_text": (tpl.get("header") or "") if htype == "TEXT" else "",
 		"parameter_format": tpl.get("parameter_format") or "",
 		"carousel_cards": tpl.get("carousel_cards"),
+		"limited_time_offer": tpl.get("limited_time_offer"),
 		"category": tpl.get("category") or "",
 	}
 
@@ -978,8 +1024,10 @@ def send_template(
 	marketing_api: bool = False,
 	redact_params: bool = False,
 	carousel_params: Any = None,
+	limited_time_offer: Any = None,
 ) -> dict[str, Any]:
-	"""Send an approved template. ``redact_params`` stores no parameter values in the mirrored ``WhatsApp Message``
+	"""Send an approved template. ``limited_time_offer``: ``{"expiration_time_ms": <future UNIX ms>}`` for a
+	limited-time-offer template. ``redact_params`` stores no parameter values in the mirrored ``WhatsApp Message``
 	(OTP sends; needs ``force_graph``). ``carousel_params``: per-card ``[{"header": {"id"|"link"}, "body": [...],
 	"buttons": [...]}]`` for a media-carousel template. ``force_graph`` always posts to Graph (returns ``wamid`` and ``message_status``),
 	``opaque_ref`` is echoed on status webhooks, ``marketing_api`` uses the Marketing Messages endpoint.
@@ -1028,7 +1076,7 @@ def send_template(
 	other_buttons, copy_comps, errors = split_copy_code_params(button_params)
 	view = _send_view(tpl) if tpl else _params_template_view(body_params, header_params)
 	header_raw = _header_list(header_params, bool(tpl))
-	components, build_errors = wt.build_send_components(view, body_params, header_raw, other_buttons, carousel_params)
+	components, build_errors = wt.build_send_components(view, body_params, header_raw, other_buttons, carousel_params, limited_time_offer)
 	errors += build_errors
 	if tpl:
 		seen = {(e["field"], e["code"]) for e in errors}
@@ -1039,7 +1087,7 @@ def send_template(
 	if errors:
 		raise BridgeError(send_error(errors))
 	components += copy_comps
-	from huf.ai.whatsapp import media_upload as _mu
+	from huf.ai.whatsapp.support import media_upload as _mu
 
 	file_ref = _mu.source_file(components)
 	if file_ref is not None:
@@ -1070,7 +1118,7 @@ def send_template(
 		raise BridgeError(_err("invalid_request", message="marketing_api requires force_graph."))
 	if redact_params and not force_graph:
 		raise BridgeError(_err("invalid_request", message="redact_params requires force_graph."))
-	if force_graph or named or any(c.get("type") in ("header", "button", "carousel") for c in components) or (tpl and _has_dynamic_url(tpl)):
+	if force_graph or named or any(c.get("type") in ("header", "button", "carousel", "limited_time_offer") for c in components) or (tpl and _has_dynamic_url(tpl)):
 		if not _may_bypass(trusted) and not frappe.has_permission("WhatsApp Message", "create"):
 			raise frappe.PermissionError("Not permitted to send WhatsApp messages")
 		template_payload: dict[str, Any] = {
@@ -1534,7 +1582,8 @@ def list_templates(account_name: str | None = None, status: str | None = None) -
 	filters: dict[str, Any] = {"whatsapp_account": account_name}
 	if status:
 		filters["status"] = status
-	rows = frappe.get_list(
+	trusted = bool(account_name) and account_name == _trusted_read_account()
+	rows = (frappe.get_all if trusted else frappe.get_list)(
 		"WhatsApp Templates",
 		filters=filters,
 		fields=[
@@ -1582,9 +1631,34 @@ def _check_sample_reference(sample: str) -> dict[str, str] | None:
 		if parsed.scheme != "https" or _is_private_host(parsed.hostname or ""):
 			return wt._e("sample", "invalid_sample", "Sample URL must be a public https URL.")
 		return None
+	if sample.startswith("/private/files/"):
+		return _check_private_sample(sample)
 	if not frappe.db.exists("File", {"file_url": sample}):
 		return wt._e("sample", "sample_not_found", "No uploaded file matches this sample path.")
 	return None
+
+
+# Inbound "WhatsApp Message" media is customer data and is never a template sample.
+_SAMPLE_ATTACH_DOCTYPES = ("WhatsApp Templates", "WhatsApp Broadcast")
+
+
+def _check_private_sample(sample: str) -> dict[str, str] | None:
+	"""A private file may be a header sample only when some File row with that URL is readable by the caller and
+	attached to a WhatsApp template or broadcast the caller can write; otherwise any private File could reach Meta.
+	Every row sharing the URL is checked, so a duplicate URL never picks an arbitrary row."""
+	names = frappe.get_all("File", filters={"file_url": sample}, pluck="name")
+	if not names:
+		return wt._e("sample", "sample_not_found", "No uploaded file matches this sample path.")
+	for name in names:
+		try:
+			file_doc = frappe.get_doc("File", name)
+			if (file_doc.attached_to_doctype in _SAMPLE_ATTACH_DOCTYPES and file_doc.attached_to_name
+					and frappe.has_permission("File", "read", file_doc)
+					and frappe.has_permission(file_doc.attached_to_doctype, "write", file_doc.attached_to_name)):
+				return None
+		except Exception:
+			continue
+	return wt._e("sample", "sample_not_permitted", "You cannot use this private file as a sample.")
 
 
 def _is_private_host(host: str) -> bool:
@@ -1763,30 +1837,11 @@ def _fetch_sample(sample: str, get: Callable[..., Any]) -> Any:
 
 _LINK_PEEK_BYTES = 2048
 _LINK_BUDGET_SECONDS = 10
-_LINK_EXTENSIONS = {
-	"image": (".jpg", ".jpeg", ".png"),
-	"video": (".mp4", ".3gp", ".3gpp"),
-	"audio": (".aac", ".amr", ".mp3", ".m4a", ".mp4", ".ogg", ".oga", ".opus"),
-	"document": (".pdf", ".txt", ".doc", ".docx", ".xls", ".xlsx", ".ppt", ".pptx"),
-	"sticker": (".webp",),
-}
-_LINK_MIME_PREFIX = {"image": "image/", "video": "video/", "audio": "audio/", "sticker": "image/"}
-_GENERIC_MIMES = ("application/octet-stream", "binary/octet-stream", "")
 _LINK_HINT = "Upload the file instead (file_url): that is the reliable way to send media."
 
 
 def _link_problem(code: str, message: str) -> BridgeError:
 	return BridgeError(_err(code, message=message, hint=_LINK_HINT))
-
-
-def _link_mime_ok(kind: str, mime: str, path: str) -> bool:
-	if mime in ("text/html", "application/xhtml+xml"):
-		return False
-	if mime in _GENERIC_MIMES:
-		return path.lower().endswith(_LINK_EXTENSIONS[kind])
-	if kind in _LINK_MIME_PREFIX:
-		return mime.startswith(_LINK_MIME_PREFIX[kind]) and (kind != "sticker" or mime == "image/webp")
-	return mime in wm.MEDIA_RULES["document"][1] or (mime.startswith("application/") and not mime.endswith(("+xml", "javascript")))
 
 
 def preflight_media_link(kind: str, link: str, http_get: Callable[..., Any] | None = None) -> None:
@@ -1898,16 +1953,6 @@ def _meta_extras(components: Any, parameter_format: Any = None, ttl: Any = None)
 	}
 
 
-_LOCAL_HEADER_TYPES = ("TEXT", "IMAGE", "DOCUMENT")  # the WhatsApp Templates.header_type options
-
-
-def _local_header_type(fmt: Any) -> str:
-	"""header_type for the local row: Meta's format when the doctype can hold it, else '' (VIDEO / LOCATION are
-	never mislabelled; the true format lives in the Template Extra's ``header_format``)."""
-	fmt = str(fmt or "").upper()
-	return fmt if fmt in _LOCAL_HEADER_TYPES else ""
-
-
 def _button_rows(spec: dict[str, Any]) -> list[dict[str, Any]]:
 	"""``wt.button_rows`` with the doctype's ``url_type`` default (Static) filled in."""
 	return [{**row, "url_type": row.get("url_type") or "Static"} for row in wt.button_rows(spec)]
@@ -1981,7 +2026,7 @@ def create_template(
 	"""
 	if not is_available():
 		return _err("bridge_unavailable")
-	if not frappe.has_permission("WhatsApp Templates", "create"):
+	if not (frappe.has_permission("WhatsApp Templates", "create") or _template_manager()):
 		raise frappe.PermissionError("Not permitted to create WhatsApp Templates")
 	checked = validate_create_payload(payload)
 	if checked.get("error"):
@@ -2110,134 +2155,6 @@ def delete_template(name: str) -> dict[str, Any]:
 	except Exception as exc:
 		return _graph_err("delete_failed", exc)
 	return {"success": True, "name": name}
-
-
-_META_BUTTON_TYPES = {
-	"URL": "Visit Website",
-	"PHONE_NUMBER": "Call Phone",
-	"QUICK_REPLY": "Quick Reply",
-	"FLOW": "Flow",
-	"MPM": "Multi-Product Message",
-	"CATALOG": "Catalog",
-	"COPY_CODE": wt.DOCTYPE_BUTTON_TYPE["COPY_CODE"],
-}
-
-
-SYNC_FIELDS = (
-	"id,name,status,rejected_reason,quality_score,category,previous_category,correct_category,"
-	"language,parameter_format,components,message_send_ttl_seconds"
-)
-
-
-def _local_template(account_name: str, name: str, language: str) -> str | None:
-	"""Docname of the local row for a Meta template (name + language), or None."""
-	langs = [language, language.replace("-", "_")] if language else [None]
-	for field in ("actual_name", "template_name"):
-		for lang in langs:
-			filters: dict[str, Any] = {"whatsapp_account": account_name, field: name}
-			if lang:
-				filters["language_code"] = lang
-			found = frappe.db.get_value("WhatsApp Templates", filters, "name")
-			if found:
-				return found
-		if language:  # legacy rows without a language code still match by name
-			found = frappe.db.get_value(
-				"WhatsApp Templates",
-				{"whatsapp_account": account_name, field: name, "language_code": ["in", ["", None]]},
-				"name",
-			)
-			if found:
-				return found
-	return None
-
-
-def _parse_meta_components(components: Any) -> dict[str, Any]:
-	"""Meta ``components`` -> WhatsApp Templates fields (``header_type``, ``header``, ``footer``,
-	``template``, ``sample_values``) plus ``buttons`` child-row dicts. Absent parts stay empty."""
-	out: dict[str, Any] = {"header_type": "", "header": "", "footer": "", "template": "", "sample_values": "", "buttons": [], "header_format": ""}
-	for comp in components if isinstance(components, list) else []:
-		if not isinstance(comp, dict):
-			continue
-		ctype = str(comp.get("type") or "").upper()
-		if ctype == "HEADER":
-			fmt = str(comp.get("format") or "").upper()
-			out["header_type"] = _local_header_type(fmt)
-			out["header_format"] = fmt
-			if fmt == "TEXT":
-				out["header"] = comp.get("text") or ""
-		elif ctype == "FOOTER":
-			out["footer"] = comp.get("text") or ""
-		elif ctype == "BODY":
-			out["template"] = comp.get("text") or ""
-			body_text = (comp.get("example") or {}).get("body_text")
-			if body_text and body_text[0]:
-				out["sample_values"] = ",".join(str(v) for v in body_text[0])
-		elif ctype == "BUTTONS":
-			for i, btn in enumerate(comp.get("buttons") or [], start=1):
-				btype = _META_BUTTON_TYPES.get(btn.get("type"))
-				if not btype:
-					continue
-				row: dict[str, Any] = {"button_type": btype, "button_label": btn.get("text"), "sequence": i}
-				if btn.get("type") == "URL":
-					row["website_url"] = btn.get("url")
-					row["url_type"] = "Dynamic" if "{{" in str(btn.get("url") or "") else "Static"
-					if btn.get("example"):
-						row["example_url"] = ",".join(btn["example"])
-						if len(row["example_url"]) > _DATA_COLUMN_LEN:
-							# Meta sample link (often a long signed CDN URL): not needed to send, so dropped
-							row.pop("example_url")
-				elif btn.get("type") == "COPY_CODE":
-					row["example_url"] = str(btn.get("example") or "")[:_DATA_COLUMN_LEN]
-				elif btn.get("type") == "PHONE_NUMBER":
-					row["phone_number"] = btn.get("phone_number")
-				out["buttons"].append(row)
-	return out
-
-
-def _write_buttons(parent: str, rows: list[dict[str, Any]]) -> None:
-	"""Replace the ``WhatsApp Button`` children of a template with ``rows`` (no controller hooks)."""
-	frappe.db.delete("WhatsApp Button", {"parent": parent, "parenttype": "WhatsApp Templates"})
-	now, user = frappe.utils.now(), frappe.session.user
-	for i, row in enumerate(rows, start=1):
-		child = frappe.new_doc("WhatsApp Button")
-		child.update(row)
-		child.sequence = row.get("sequence") or i
-		child.parent, child.parenttype, child.parentfield = parent, "WhatsApp Templates", "buttons"
-		child.idx = i
-		child.owner = child.modified_by = user
-		child.creation = child.modified = now
-		child.docstatus = 0
-		child.db_insert()
-
-
-def _refresh_local_components(name: str, tpl: dict[str, Any]) -> bool:
-	"""Bring a local row's header/body/footer/buttons in line with Meta's components; True when changed."""
-	comps = tpl.get("components")
-	if not isinstance(comps, list) or not comps:
-		return False  # no component info from Meta: leave the row alone
-	parsed = _parse_meta_components(comps)
-	current = frappe.db.get_value(
-		"WhatsApp Templates", name, ["template", "header_type", "header", "footer", "sample_values"], as_dict=True
-	) or {}
-	changes = {}
-	for key in ("template", "header_type", "header", "footer"):
-		if (current.get(key) or "") != (parsed[key] or ""):
-			changes[key] = parsed[key] or ""
-	# Meta only returns body examples when it has them; never wipe local samples with nothing
-	if parsed["sample_values"] and (current.get("sample_values") or "") != parsed["sample_values"]:
-		changes["sample_values"] = parsed["sample_values"]
-	local_buttons = frappe.get_all(
-		"WhatsApp Button",
-		filters={"parent": name, "parenttype": "WhatsApp Templates"},
-		fields=["button_type", "button_label", "website_url", "phone_number"],
-		order_by="idx asc",
-	)
-	buttons_changed = _button_sig(local_buttons) != _button_sig(parsed["buttons"])
-	if changes:
-		frappe.db.set_value("WhatsApp Templates", name, changes)
-	if buttons_changed:
-		_write_buttons(name, parsed["buttons"])
-	return bool(changes or buttons_changed)
 
 
 def _import_template(account_name: str, tpl: dict[str, Any]) -> str:
@@ -2867,6 +2784,13 @@ def _existing_header_sample_url(extra: dict[str, Any], state: dict[str, Any]) ->
 	return value if wt.is_http_url(value) else ""
 
 
+def _row_sample_reference(value: Any) -> str:
+	"""The row's own stored header sample (an http(s) URL or a /files path) when Meta's components hold neither a handle
+	nor a URL, so an unchanged media header can still be uploaded again on edit; '' otherwise."""
+	value = str(value or "").strip()
+	return value if wt.is_http_url(value) or value.startswith(("/files/", "/private/files/")) else ""
+
+
 _ROUNDTRIP_SECTIONS = ("HEADER", "BODY", "FOOTER", "BUTTONS")
 _SECTION_RANK = {"HEADER": 0, "BODY": 1, "FOOTER": 3, "BUTTONS": 4}
 _SECTION_KEYS = {
@@ -2952,11 +2876,14 @@ def get_template(name: str) -> dict[str, Any]:
 	"""
 	if not is_available():
 		return _err("bridge_unavailable")
-	if not frappe.has_permission("WhatsApp Templates", "read"):
+	trusted = _trusted_read_account()
+	if not trusted and not frappe.has_permission("WhatsApp Templates", "read"):
 		raise frappe.PermissionError("Not permitted to read WhatsApp Templates")
 	if not name or not frappe.db.exists("WhatsApp Templates", name):
 		return _err("not_found")
 	row = frappe.db.get_value("WhatsApp Templates", name, _ROW_FIELDS, as_dict=True)
+	if trusted and (row.get("whatsapp_account") or "") != trusted:
+		return _err("not_found")  # a trusted read sees only its own gateway's account
 	state = _state_row(name, row.get("whatsapp_account")) or {}
 	status = (state.get("status") or row.get("status") or "").upper()
 	quota = edit_quota(status, state.get("edit_log"), blocked_until=_edit_blocked_until(row.get("whatsapp_account"), name))
@@ -3042,7 +2969,7 @@ def edit_template(
 	"""
 	if not is_available():
 		return _err("bridge_unavailable")
-	if not frappe.has_permission("WhatsApp Templates", "write"):
+	if not (frappe.has_permission("WhatsApp Templates", "write") or _template_manager()):
 		raise frappe.PermissionError("Not permitted to edit WhatsApp Templates")
 	if not isinstance(payload, dict):
 		return _err("invalid_payload", message="payload must be an object")
@@ -3132,7 +3059,7 @@ def edit_template(
 		if handle:
 			merged["header_handle"] = handle
 		else:
-			url = _existing_header_sample_url(extra, state)
+			url = _existing_header_sample_url(extra, state) or _row_sample_reference(merged.get("sample"))
 			if not url:
 				return _err("media_header_edit_unsupported", message="The current media header cannot be re-sent; provide a new sample file.")
 			# imported header: only Meta's sample URL is known, which is not a handle: fetch and upload it again

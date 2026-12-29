@@ -1,4 +1,4 @@
-import { Home, SlidersHorizontal, LogOut, ChevronsUpDown } from 'lucide-react';
+import { Home, Trash2, SlidersHorizontal, LogOut, ChevronsUpDown } from 'lucide-react';
 import { useNavigate } from 'react-router-dom';
 
 import {
@@ -51,10 +51,10 @@ export function ChatRailFooter({ className }: ChatRailFooterProps) {
             className
           )}
         >
-          <span className="flex h-[22px] w-[22px] flex-none items-center justify-center rounded-full bg-signal text-[10px] text-white">
+          <span className="flex h-[22px] w-[22px] flex-none items-center justify-center rounded-full bg-signal text-chat-tag text-white">
             {getInitials(displayName)}
           </span>
-          <span className="min-w-0 flex-1 truncate text-[13px]">{displayName}</span>
+          <span className="min-w-0 flex-1 truncate text-chat-ui">{displayName}</span>
           <ChevronsUpDown className="h-[15px] w-[15px] shrink-0 text-steel-soft" />
         </button>
       </DropdownMenuTrigger>
@@ -62,6 +62,10 @@ export function ChatRailFooter({ className }: ChatRailFooterProps) {
         <DropdownMenuItem onClick={() => navigate('/')}>
           <Home className="mr-2 h-4 w-4" />
           Hub
+        </DropdownMenuItem>
+        <DropdownMenuItem onClick={() => navigate('/chat/trash')}>
+          <Trash2 className="mr-2 h-4 w-4" />
+          Trash
         </DropdownMenuItem>
         <DropdownMenuItem onClick={() => navigate('/settings/general')}>
           <SlidersHorizontal className="mr-2 h-4 w-4" />

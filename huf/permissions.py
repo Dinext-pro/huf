@@ -18,6 +18,8 @@ Public API
   get_me()                         -> dict          (whitelisted API for frontend)
 """
 
+from typing import Any
+
 import frappe
 from frappe import _
 
@@ -34,6 +36,7 @@ CAPABILITIES: dict[str, str] = {
 	"agent.edit": "Edit Agents",
 	"agent.delete": "Delete Agents",
 	"agent.view_all": "View All Agents",
+	"agent.model.override": "Override The Model On Agents",
 	# --- Chat ---
 	"chat.use": "Use Chat",
 	"chat.view_own": "View Own Conversations",
@@ -71,7 +74,11 @@ CAPABILITIES: dict[str, str] = {
 	"roles.manage": "Manage Roles",
 	# --- Code Execution ---
 	"execution_profile.manage": "Manage Execution Profiles",
+	"runtime_pool.manage": "Manage Runtime Pools",
+	"runner.manage": "Manage Runners and Runner Tokens",
+	"executor.manage": "Manage Executors (own entries)",
 	"network_access_policy.manage": "Manage Network Access Policies",
+	"workspace.manage": "Manage Workspaces and Bindings",
 	"execution.approve": "Approve Code Executions",
 	"code_execution.run": "Run Code Execution Tool",
 	# --- SSH Execution ---
@@ -82,16 +89,37 @@ CAPABILITIES: dict[str, str] = {
 	"docker.run": "Run Docker Execution Tool",
 	# --- Channels ---
 	"channels.reply": "Reply to Channel Conversations",
+	# --- WhatsApp ---
+	"whatsapp.templates.manage": "Create And Edit WhatsApp Templates",
+	"whatsapp.broadcasts.manage": "Create And Schedule WhatsApp Broadcasts",
+	# --- Subscription CLI Runtimes ---
+	"subscription_runtime.manage": "Manage Subscription Runtimes",
+	"subscription_runtime.use": "Use Subscription Runtimes",
 	# --- Developer Platform ---
 	"developer.access": "Access Developer Platform",
 	"developer.keys.manage": "Manage Developer API Keys",
+	# --- Decision Runtime ---
+	"decision.admin": "Administer Decision Runtime",
+	"decision.author": "Author Decision Policies",
+	"decision.run": "Run Decisions",
+	# --- Evaluations ---
+	"evals.read": "View Evaluation Datasets",
+	"evals.write": "Edit Evaluation Datasets",
+	"evals.run": "Run Evaluations",
+	"evals.override": "Override Failed Evaluation Gates",
 }
+
+# Capabilities an installed app may grant to one of its own Frappe roles through the ``huf_role_capabilities`` hook
+# ({"<Frappe Role>": ["<capability>", ...]}). Only these narrow WhatsApp authoring capabilities can be granted this way:
+# an app never hands out admin, agent, flow or code capabilities, and sends still pass every pre-send hook.
+APP_GRANTABLE_CAPABILITIES: frozenset[str] = frozenset({"whatsapp.templates.manage", "whatsapp.broadcasts.manage"})
 
 # Capabilities granted to each default Huf Role.
 # Used during installation to seed Huf Role Permission child rows.
 DEFAULT_ROLE_CAPABILITIES: dict[str, list[str]] = {
 	"Huf Admin": list(CAPABILITIES.keys()),  # everything
 	"Huf Manager": [
+		"executor.manage",
 		"agent.use",
 		"agent.create",
 		"agent.edit",
@@ -115,15 +143,25 @@ DEFAULT_ROLE_CAPABILITIES: dict[str, list[str]] = {
 		"data.records.view_all",
 		"data.records.edit_all",
 		"execution_profile.manage",
+		"runtime_pool.manage",
 		"network_access_policy.manage",
+		"workspace.manage",
 		"execution.approve",
 		"code_execution.run",
 		"ssh_connection.manage",
 		"ssh.run",
 		"ssh.approve",
 		"docker.run",
+		"subscription_runtime.manage",
+		"subscription_runtime.use",
 		"developer.access",
 		"developer.keys.manage",
+		"decision.admin",
+		"decision.author",
+		"decision.run",
+		"evals.read",
+		"evals.write",
+		"evals.run",
 	],
 	"Huf User": [
 		"agent.use",
@@ -137,8 +175,10 @@ DEFAULT_ROLE_CAPABILITIES: dict[str, list[str]] = {
 		"data.records.edit_own",
 		"code_execution.run",
 		"ssh.run",
+		"subscription_runtime.use",
 		"developer.access",
 		"developer.keys.manage",
+		"decision.run",
 	],
 	"Huf Viewer": [
 		"agent.use",
@@ -161,7 +201,7 @@ HUF_ROLE_FRAPPE_ROLE_MAP: dict[str, str] = {
 	"Huf Gateway User": "Huf Gateway User",
 }
 
-# Every Frappe System User gets these by default (see huf_user_role.ensure_default_huf_roles):
+# Every Frappe System User gets the gateway role by default; no Huf role by default (System Managers are Huf Admin already) (see huf_user_role.ensure_default_huf_roles):
 # the Huf role they start with, and the gateway role so they can be a channel's Run as user.
 # Nobody is ever given Huf Admin (which is Frappe's System Manager) automatically.
 DEFAULT_SYSTEM_USER_HUF_ROLE = "Huf Manager"
@@ -206,28 +246,49 @@ def get_user_huf_role(user: str | None = None) -> str | None:
 	if user == ADMINISTRATOR or _is_system_manager(user):
 		return "Huf Admin"
 
-	huf_role = frappe.db.get_value(
+	# Stored row and native Frappe roles UNION: the highest-ranked role wins, so a
+	# stored low-privilege row (e.g. the default Huf Gateway User) never hides a
+	# higher native role such as Huf Admin or Huf Manager.
+	candidates = _huf_role_candidates(user)
+	if not candidates:
+		return None
+	rank = ["Huf Admin", "Huf Manager", "Huf User", "Huf Viewer", "Huf Gateway User"]
+
+	def _rank(role: str) -> int:
+		if role in rank:
+			return rank.index(role)
+		# A custom Huf Role ranks as the built-in Frappe role it maps to, so the native role that
+		# assignment always grants alongside it does not hide it. One that maps to no built-in role is
+		# an explicit admin assignment and is not outranked by any native role.
+		mapped = frappe.db.get_value("Huf Role", role, "frappe_role")
+		return rank.index(mapped) if mapped in rank else -1
+
+	# On a tie the stored assignment (first candidate) wins: min() keeps the first minimum.
+	return min(candidates, key=_rank)
+
+
+def _huf_role_candidates(user: str) -> list[str]:
+	"""Every Huf role the user holds: the stored Huf User Role row plus the native Frappe Huf roles."""
+	candidates = []
+	stored = frappe.db.get_value(
 		"Huf User Role",
 		{"user": user, "enabled": 1},
 		"huf_role",
 	)
-	if huf_role:
-		return huf_role
-
-	# Fallback: check standard Frappe Roles if no Huf User Role record exists
+	if stored:
+		candidates.append(stored)
 	user_roles = frappe.get_roles(user)
-	if "Huf Manager" in user_roles:
-		return "Huf Manager"
+	# The Frappe role "Huf Admin" alone (without System Manager) maps to the Huf Manager
+	# capability set: a role name must never grant more than DocType permissions back.
+	if "Huf Manager" in user_roles or "Huf Admin" in user_roles:
+		candidates.append("Huf Manager")
 	if "Huf User" in user_roles:
-		return "Huf User"
+		candidates.append("Huf User")
 	if "Huf Viewer" in user_roles:
-		return "Huf Viewer"
-	# Resolved last: a user with any higher Huf role keeps that role; the
-	# gateway role never adds anything on top of it.
+		candidates.append("Huf Viewer")
 	if "Huf Gateway User" in user_roles:
-		return "Huf Gateway User"
-
-	return None
+		candidates.append("Huf Gateway User")
+	return candidates
 
 
 def get_user_capabilities(user: str | None = None) -> list[str]:
@@ -248,22 +309,45 @@ def get_user_capabilities(user: str | None = None) -> list[str]:
 	if cached is not None:
 		return cached
 
-	huf_role = get_user_huf_role(user)
-	if not huf_role:
-		result: list[str] = []
+	# Capabilities are the union over every Huf role held, so a custom stored role that adds a capability
+	# (for example flows.execute_code) is never hidden by a higher-ranked native role.
+	huf_roles = _huf_role_candidates(user)
+	granted = app_granted_capabilities(frappe.get_roles(user), frappe.get_hooks("huf_role_capabilities"))
+	if not huf_roles:
+		result: list[str] = list(granted)
 		frappe.cache().set_value(_cache_key(user), result, expires_in_sec=300)
 		return result
 
 	rows = frappe.get_all(
 		"Huf Role Permission",
-		filters={"parent": huf_role},
+		filters={"parent": ["in", huf_roles]},
 		fields=["capability"],
 		# Capability lookup must read its own permission table without requiring the caller to hold role-permission read rights.
 		ignore_permissions=True,
 	)
-	result = [r.capability for r in rows if r.capability in CAPABILITIES]
+	result = list(dict.fromkeys([*(r.capability for r in rows if r.capability in CAPABILITIES), *granted]))
 	frappe.cache().set_value(_cache_key(user), result, expires_in_sec=300)
 	return result
+
+
+def app_granted_capabilities(user_roles: Any, hook: Any) -> list[str]:
+	"""Pure. The APP_GRANTABLE_CAPABILITIES that ``huf_role_capabilities`` hook entries grant to any of ``user_roles``.
+
+	``hook`` is the merged hook value: {role: [capability, ...]} (Frappe merges each app's dict, values become lists).
+	Anything outside APP_GRANTABLE_CAPABILITIES is ignored.
+	"""
+	if not isinstance(hook, dict):
+		return []
+	roles = set(user_roles or [])
+	out: list[str] = []
+	for role, caps in hook.items():
+		if role not in roles:
+			continue
+		flat = []
+		for cap in caps if isinstance(caps, list | tuple | set) else [caps]:
+			flat.extend(cap if isinstance(cap, list | tuple) else [cap])
+		out.extend(c for c in flat if c in APP_GRANTABLE_CAPABILITIES and c not in out)
+	return out
 
 
 def has_capability(user: str | None, capability: str) -> bool:

@@ -1,4 +1,13 @@
-import { parseServerDate } from "@/lib/serverTime";
+import { parseServerDate, useSiteTimezone } from "@/lib/serverTime";
+
+/**
+ * Hook form of formatTimeAgo: subscribes to the site time zone so naive Frappe datetimes are
+ * interpreted in site time (and the label re-renders once the zone has loaded).
+ */
+export function useTimeAgo(date: string | Date | null | undefined): string {
+  useSiteTimezone();
+  return formatTimeAgo(date);
+}
 
 /**
  * Formats a date string or Date object into a human-readable "time ago" string
@@ -30,12 +39,12 @@ export function formatTimeAgo(date: string | Date | null | undefined): string {
     
     // Handle future dates
     if (diffInMs < 0) {
-      return 'Just now';
+      return 'just now';
     }
     
     // Less than a minute
     if (diffInSeconds < 60) {
-      return 'Just now';
+      return 'just now';
     }
     
     // Less than an hour
