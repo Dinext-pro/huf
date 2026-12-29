@@ -10,7 +10,8 @@ from tempfile import TemporaryDirectory
 import frappe
 from frappe import _
 
-from huf.ai import audio_service, speechkit
+from huf.ai import audio_service
+from huf.ai.voice import speechkit
 from huf.ai.voice.dictation import _speechkit_transcription
 
 _RECORDING_FORMATS = {
