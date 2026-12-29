@@ -3,6 +3,8 @@ Tests for Agent-level gating of SSH execution.
 
 Run with: bench --site <site> run-tests --app huf --module huf.huf.doctype.agent.test_agent_ssh
 """
+from unittest.mock import patch
+
 import frappe
 from frappe.tests import IntegrationTestCase
 
@@ -22,6 +24,10 @@ class TestAgentSSH(IntegrationTestCase):
 		self._connections = []
 		self._calls = []
 		self._approvals = []
+		# SSH is fail-closed without a network policy; these tests cover agent gating, not egress policy.
+		conf_patch = patch.dict(frappe.conf, {"huf_ssh_allow_unrestricted_network": 1})
+		conf_patch.start()
+		self.addCleanup(conf_patch.stop)
 		self.provider = self._ensure_provider()
 		self.model = self._ensure_model(self.provider)
 
@@ -61,7 +67,11 @@ class TestAgentSSH(IntegrationTestCase):
 		return provider.name
 
 	def _ensure_model(self, provider):
-		existing = frappe.db.get_value("AI Model", {"provider": provider}, "name")
+		existing = frappe.db.get_value(
+			"AI Model",
+			{"provider": provider, "modalities": ["not in", ["Decision"]]},
+			"name",
+		)
 		if existing:
 			return existing
 		model = frappe.get_doc(

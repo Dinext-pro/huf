@@ -20,8 +20,9 @@ from frappe.rate_limiter import rate_limit
 from huf.ai.whatsapp.management import (
 	_bridge_guard,
 	_error,
-	_send_authority as _require_send_authority,
+	_broadcast_authority as _require_send_authority,
 	_gateway_write_allowed,
+	_has_cap,
 	_gateway_read_allowed,
 	_gateway_whatsapp_account,
 	_TEMPLATE_RECORD_RE,
@@ -43,6 +44,7 @@ from huf.ai.whatsapp.broadcast.support.api_helpers import (  # noqa: F401 - move
 	_broadcast_audit,
 	_broadcast_view,
 	_carousel_template_problem,
+	_lto_template_problem,
 	_json_param,
 	_mask_digits,
 	_mask_phone,
@@ -67,12 +69,17 @@ def _broadcast_row(broadcast: Any) -> dict[str, Any] | dict[str, str]:
 	)
 
 
+def _broadcast_write_allowed(gateway: str) -> bool:
+	"""Gateway write authority, or the app-granted ``whatsapp.broadcasts.manage`` capability."""
+	return bool(_gateway_write_allowed(gateway)) or _has_cap("whatsapp.broadcasts.manage")
+
+
 def _require_broadcast_write(broadcast: Any) -> dict[str, Any]:
 	"""Broadcast row after proving WRITE authority on ITS gateway (never trust a caller-supplied gateway)."""
 	row = _broadcast_row(broadcast)
 	if row.get("error"):
 		return row
-	if not _gateway_write_allowed(row.get("gateway")):
+	if not _broadcast_write_allowed(row.get("gateway")):
 		raise frappe.PermissionError(_("Not permitted to manage broadcasts on this Gateway"))
 	return row
 
@@ -102,6 +109,7 @@ def create_broadcast(
 	mps: Any = None,
 	send_via: str | None = None,
 	carousel_params: Any = None,
+	limited_time_offer: Any = None,
 	fallback_channels: Any = None,
 	fallback_body: str | None = None,
 	fallback_body_kind: str | None = None,
@@ -151,6 +159,10 @@ def create_broadcast(
 		problem = broadcast_params.carousel_error(carousel) or _carousel_template_problem(tpl, carousel)
 		if problem:
 			return _error("invalid_params", problem)
+		lto = _json_param(limited_time_offer, "limited_time_offer")
+		problem = broadcast_params.lto_error(lto) or _lto_template_problem(tpl, lto)
+		if problem:
+			return _error("invalid_params", problem)
 		fallback = fallback_config.clean({
 			"fallback_channels": fallback_channels, "fallback_body": fallback_body, "fallback_body_kind": fallback_body_kind,
 			"fallback_sms_gateway": fallback_sms_gateway, "fallback_email_gateway": fallback_email_gateway,
@@ -184,6 +196,7 @@ def create_broadcast(
 			"header_params": json.dumps(header) if header is not None else None,
 			"button_params": json.dumps(buttons) if buttons is not None else None,
 			"carousel_params": json.dumps(carousel) if carousel is not None else None,
+			"limited_time_offer": json.dumps(lto) if lto is not None else None,
 			"consent_source": (consent_source or "").strip() or None,
 			"consent_attested": 0,
 			"max_recipients": cap,
@@ -203,13 +216,14 @@ def update_broadcast(
 	broadcast: str | None = None,
 	title: str | None = None,
 	carousel_params: Any = _UNSET,
+	limited_time_offer: Any = _UNSET,
 	fallback_channels: Any = _UNSET,
 	fallback_body: Any = _UNSET,
 	fallback_body_kind: Any = _UNSET,
 	fallback_sms_gateway: Any = _UNSET,
 	fallback_email_gateway: Any = _UNSET,
 ) -> dict[str, Any]:
-	"""Change a Draft broadcast's title, carousel defaults or cross-channel failover. Only the fields you pass change.
+	"""Change a Draft broadcast's title, carousel defaults, limited-time-offer expiry or cross-channel failover. Only the fields you pass change.
 
 	Failover: ``fallback_channels`` an ordered subset of ``["sms","email"]`` (empty list clears it, with the body and
 	kind), ``fallback_body`` plain text (required when channels are set), ``fallback_body_kind`` ``marketing`` or
@@ -237,6 +251,12 @@ def update_broadcast(
 			if problem:
 				return _error("invalid_params", problem)
 			values["carousel_params"] = json.dumps(carousel) if carousel is not None else None
+		if limited_time_offer is not _UNSET:
+			lto = _json_param(limited_time_offer, "limited_time_offer")
+			problem = broadcast_params.lto_error(lto) or _lto_template_problem(row.get("template"), lto)
+			if problem:
+				return _error("invalid_params", problem)
+			values["limited_time_offer"] = json.dumps(lto) if lto is not None else None
 		cleaned = fallback_config.clean(given)
 		if "fallback_channels" in given and not cleaned.get("fallback_channels"):
 			cleaned.update({"fallback_body": None, "fallback_body_kind": None})  # cleared channels clear the config
@@ -316,13 +336,20 @@ def add_broadcast_recipients(
 	result = None
 	try:
 		for attempt in range(policy.get("prepare_retries")):
+			savepoint = f"huf_bc_prepare_{attempt}"
+			frappe.db.savepoint(savepoint)
 			try:
 				result = br.prepare(broadcast, rows)
+				frappe.db.release_savepoint(savepoint)
 				break
+			except frappe.DuplicateEntryError:
+				# G-3: a concurrent add can still collide on a key the bulk insert does not cover. Undo only this prepare (R8 L4):
+				# the caller's earlier writes in the same transaction stay. prepare is idempotent (duplicates are skipped), so redo it.
+				frappe.db.rollback(save_point=savepoint)
 			except frappe.QueryDeadlockError:
-				frappe.db.rollback()  # the whole prepare is idempotent (duplicates are skipped), so redo it
-				if attempt < policy.get("prepare_retries") - 1:
-					time.sleep(random.uniform(0.05, 0.25))
+				frappe.db.rollback()  # InnoDB already rolled the whole transaction back on a deadlock; resync and redo
+			if attempt < policy.get("prepare_retries") - 1:
+				time.sleep(random.uniform(0.05, 0.25))
 	finally:
 		frappe.flags.in_broadcast_api = prev
 	if result is None:
@@ -340,6 +367,7 @@ def add_broadcast_recipients(
 	_broadcast_audit(
 		broadcast, "recipients_added",
 		added=result.get("added"), skipped=result.get("skipped_total"), invalid=result.get("invalid_total"),
+		capped=result.get("capped_count"),
 	)
 	return {"success": True, **result}
 

@@ -20,7 +20,7 @@ class TestConversationAccess(TestCase):
 		stack.enter_context(patch.object(frappe, "logger", return_value=Mock()))
 		self.policy = SimpleNamespace(
 			get_hooks=Mock(return_value=["adapter.check"]), get_attr=Mock(return_value=self.check_scope),
-			session=self.session,
+			session=self.session, PermissionError=frappe.PermissionError,
 		)
 		stack.enter_context(patch.object(conversation_access, "frappe", self.policy))
 

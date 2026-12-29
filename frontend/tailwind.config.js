@@ -12,6 +12,9 @@ export default {
   ],
   theme: {
     extend: {
+      // steel-soft as TEXT uses the AA ink step in every variant (hover:, placeholder:,
+      // disabled:, group-hover:, dark:, ...). Border/bg/ring keep the raw swatch.
+      textColor: { 'steel-soft': 'var(--steel-soft-ink)' },
       colors: {
         // HUF Design System tokens
         paper:          'var(--paper)',
@@ -194,6 +197,11 @@ export default {
           { fontWeight: 'var(--text-ui-weight)' },
         ],
         meta: ['var(--text-meta-size)', {}],
+        // Chat shell sizes (no weight/tracking side effects), see index.css --chat-text-*.
+        'chat-ui': ['var(--chat-text-ui)', {}],
+        'chat-title': ['var(--chat-text-title)', {}],
+        'chat-tag': ['var(--chat-text-tag)', {}],
+        'chat-glyph': ['var(--chat-text-glyph)', {}],
         eyebrow: [
           'var(--text-eyebrow-size)',
           { letterSpacing: 'var(--text-eyebrow-tracking)' },

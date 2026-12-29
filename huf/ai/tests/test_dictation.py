@@ -11,6 +11,7 @@ import frappe
 import requests
 
 from huf.ai import audio_service
+from huf.ai.voice import dictation
 
 
 def wav_data(seconds=1):
@@ -35,16 +36,17 @@ class TestDictation(unittest.TestCase):
         flags = patch.object(frappe, "flags", SimpleNamespace(mute_messages=True))
         self.addCleanup(flags.stop)
         flags.start()
-        translate = patch.object(audio_service, "_", side_effect=lambda text: text)
-        self.addCleanup(translate.stop)
-        translate.start()
+        for module in (audio_service, dictation):
+            translate = patch.object(module, "_", side_effect=lambda text: text)
+            self.addCleanup(translate.stop)
+            translate.start()
         self.agent = SimpleNamespace(provider="ChatProvider", stt_model="yandex-speechkit/general")
         docs = {
             ("Agent", "Raven Agent"): self.agent,
             ("AI Model", self.agent.stt_model): SimpleNamespace(
                 provider="SpeechProvider", model_name=self.agent.stt_model
             ),
-            ("AI Provider", "SpeechProvider"): SimpleNamespace(
+            ("AI Provider", "SpeechProvider"): frappe._dict(
                 provider_name="SpeechProvider",
                 api_base_url="https://stt.api.cloud.yandex.net",
                 get_password=lambda field: "speech-key",

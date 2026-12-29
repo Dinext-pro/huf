@@ -1,6 +1,14 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { getFrappeErrorMessage } from '@/lib/frappe-error';
 import { endHufSession, startHufSession, type VoiceSessionActions, type VoiceStartSessionResult } from './voice/sessionActions';
+import { openSidecarSocket } from '@/voice/voiceSidecarSocket';
+import {
+  parseRealtimeFrame,
+  playedAudioMs,
+  REALTIME_PCM_RATE,
+  reserveUserTurn,
+  resolveUserTurn,
+} from '@/lib/realtimeFrames';
 
 export type VoiceCallStatus = 'idle' | 'connecting' | 'live' | 'error' | 'ended';
 
@@ -34,8 +42,12 @@ const CAPTURE_SAMPLE_RATE = 16000;
  * dependency-free implementation — good enough for a mic capture path, not a
  * general-purpose resampler.
  */
-function floatTo16kPcm16(input: Float32Array, inputSampleRate: number): ArrayBuffer {
-  const ratio = inputSampleRate / CAPTURE_SAMPLE_RATE;
+function floatTo16kPcm16(
+  input: Float32Array,
+  inputSampleRate: number,
+  targetSampleRate = CAPTURE_SAMPLE_RATE,
+): ArrayBuffer {
+  const ratio = inputSampleRate / targetSampleRate;
   const outLength = Math.floor(input.length / ratio);
   const out = new Int16Array(outLength);
   for (let i = 0; i < outLength; i += 1) {
@@ -97,7 +109,7 @@ function base64FromArrayBuffer(buffer: ArrayBuffer): string {
  * - litellm_realtime: `response.audio_transcript.delta` (`{delta}`, partial)
  *   and `response.audio_transcript.done` (`{transcript}`, final) for the
  *   agent's spoken text — this matches exactly what the sidecar itself
- *   parses in `_try_persist_agent_turn` (huf/ai/voice/sidecar/app.py), so
+ *   parses in `_persist_completed_turn` (huf/ai/voice/sidecar/app.py), so
  *   confidence here is high. User-side transcription
  *   (`conversation.item.input_audio_transcription.completed`) is NOT
  *   implemented: the sidecar never sends a `session.update` enabling input
@@ -124,6 +136,10 @@ export function useVoiceCall(
   const currentCallRef = useRef<AbortController | null>(null);
   const isMutedRef = useRef(false);
   const playbackTimeRef = useRef(0);
+  // Barge-in: every scheduled output chunk, so it can be cut when the caller speaks,
+  // plus the output item being played and when/how much of it was scheduled.
+  const activeSourcesRef = useRef<Set<AudioBufferSourceNode>>(new Set());
+  const outputItemRef = useRef<{ id: string; startedAt: number; scheduledMs: number } | null>(null);
   // litellm_realtime streams the agent's transcript as delta/done events
   // with no turn id of its own to key off — this tracks the in-progress
   // turn's locally-generated id so successive deltas update the same entry,
@@ -155,6 +171,8 @@ export function useVoiceCall(
       playbackContextRef.current = null;
     }
     playbackTimeRef.current = 0;
+    activeSourcesRef.current.clear();
+    outputItemRef.current = null;
   }, []);
 
   const closeSocket = useCallback(() => {
@@ -191,7 +209,42 @@ export function useVoiceCall(
     source.connect(ctx.destination);
     const startAt = Math.max(ctx.currentTime, playbackTimeRef.current);
     source.start(startAt);
+    activeSourcesRef.current.add(source);
+    source.onended = () => activeSourcesRef.current.delete(source);
     playbackTimeRef.current = startAt + audioBuffer.duration;
+  }, []);
+
+  /**
+   * Barge-in: the caller started speaking, so stop whatever the agent is
+   * still saying (already-scheduled chunks included) and tell the provider how
+   * much of the answer was actually heard.
+   */
+  const interruptPlayback = useCallback((ws: WebSocket | null) => {
+    const ctx = playbackContextRef.current;
+    const item = outputItemRef.current;
+    for (const source of activeSourcesRef.current) {
+      source.onended = null;
+      try {
+        source.stop();
+      } catch {
+        // Already finished.
+      }
+    }
+    activeSourcesRef.current.clear();
+    if (ctx) {
+      playbackTimeRef.current = ctx.currentTime;
+    }
+    if (item && ctx && ws && ws.readyState === WebSocket.OPEN) {
+      ws.send(
+        JSON.stringify({
+          type: 'conversation.item.truncate',
+          item_id: item.id,
+          content_index: 0,
+          audio_end_ms: playedAudioMs(item.startedAt, ctx.currentTime, item.scheduledMs),
+        }),
+      );
+    }
+    outputItemRef.current = null;
   }, []);
 
   /**
@@ -216,7 +269,7 @@ export function useVoiceCall(
   );
 
   const startMicCapture = useCallback(
-    async (signal: AbortSignal, onFrame: (pcm16: ArrayBuffer) => void) => {
+    async (signal: AbortSignal, onFrame: (pcm16: ArrayBuffer) => void, targetSampleRate = CAPTURE_SAMPLE_RATE) => {
       const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
       if (signal.aborted) {
         stream.getTracks().forEach((track) => track.stop());
@@ -243,7 +296,7 @@ export function useVoiceCall(
           return;
         }
         const input = event.inputBuffer.getChannelData(0);
-        const pcm16 = floatTo16kPcm16(input, audioContext.sampleRate);
+        const pcm16 = floatTo16kPcm16(input, audioContext.sampleRate, targetSampleRate);
         onFrame(pcm16);
       };
 
@@ -405,8 +458,7 @@ export function useVoiceCall(
         // at the same origin as the frontend. Adjust per-deployment if the
         // sidecar is hosted separately.
         const wsProtocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-        const sidecarUrl = `${wsProtocol}//${window.location.host}${result.sidecar_ws_path}`;
-        const ws = new WebSocket(sidecarUrl);
+        const ws = openSidecarSocket(wsProtocol, window.location.host, result, true);
         wsRef.current = ws;
 
         ws.onopen = () => {
@@ -415,7 +467,7 @@ export function useVoiceCall(
               return;
             }
             ws.send(pcm16);
-          }).catch((err) => {
+          }, REALTIME_PCM_RATE).catch((err) => {
             handleTransportError(connection, err instanceof Error ? err.message : 'Microphone access failed');
           });
 
@@ -436,36 +488,58 @@ export function useVoiceCall(
           if (typeof event.data !== 'string') {
             return;
           }
-          // String frames are JSON control/status/transcript messages
-          // relayed from the OpenAI Realtime API by the sidecar (see
-          // huf/ai/voice/sidecar/app.py's own `_try_persist_agent_turn`,
-          // which parses this same wire format for `response.audio_
-          // transcript.done`). Defensive try/catch: a parse failure here
-          // must never affect the live audio path above.
-          try {
-            const parsed = JSON.parse(event.data) as {
-              type?: string;
-              delta?: string;
-              transcript?: string;
-              item_id?: string;
-              response_id?: string;
-            };
-            if (parsed?.type === 'response.audio_transcript.delta' && parsed.delta) {
-              const id = streamingAgentTurnIdRef.current ?? parsed.item_id ?? parsed.response_id ?? nextTranscriptId();
-              streamingAgentTurnIdRef.current = id;
-              upsertTranscriptTurn(id, 'agent', parsed.delta, false, true);
-            } else if (parsed?.type === 'response.audio_transcript.done') {
-              const id = streamingAgentTurnIdRef.current ?? parsed.item_id ?? parsed.response_id ?? nextTranscriptId();
-              upsertTranscriptTurn(id, 'agent', parsed.transcript ?? '', true, false);
-              streamingAgentTurnIdRef.current = null;
+          // String frames are the provider's JSON realtime events relayed by
+          // the sidecar. Audio arrives as base64 PCM16 deltas (not binary
+          // frames); transcripts as agent delta/done and the user's
+          // transcribed turn (enabled by the sidecar's session.update).
+          const frame = parseRealtimeFrame(event.data);
+          if (frame.kind === 'audio') {
+            const binary = atob(frame.base64);
+            const bytes = new Uint8Array(binary.length);
+            for (let i = 0; i < binary.length; i += 1) {
+              bytes[i] = binary.charCodeAt(i);
             }
-            // `conversation.item.input_audio_transcription.completed` (user
-            // speech) is deliberately NOT handled here — the sidecar never
-            // sends a session.update enabling input transcription, so there
-            // is no evidence the provider emits it for these sessions. Left
-            // as a documented gap rather than fabricated.
-          } catch {
-            // Non-JSON/malformed string frames are ignored.
+            const ctx = playbackContextRef.current;
+            if (ctx && frame.itemId) {
+              const current = outputItemRef.current;
+              const startAt = Math.max(ctx.currentTime, playbackTimeRef.current);
+              const chunkMs = (bytes.byteLength / 2 / REALTIME_PCM_RATE) * 1000;
+              outputItemRef.current =
+                current && current.id === frame.itemId
+                  ? { ...current, scheduledMs: current.scheduledMs + chunkMs }
+                  : { id: frame.itemId, startedAt: startAt, scheduledMs: chunkMs };
+            }
+            playIncomingPcm16(bytes.buffer, REALTIME_PCM_RATE);
+          } else if (frame.kind === 'speech_started') {
+            interruptPlayback(ws);
+            // The agent line being spoken is cut short: close it, so the next response starts fresh.
+            if (streamingAgentTurnIdRef.current) {
+              const cutId = streamingAgentTurnIdRef.current;
+              streamingAgentTurnIdRef.current = null;
+              setTranscript((prev) => prev.map((turn) => (turn.id === cutId ? { ...turn, final: true } : turn)));
+            }
+            if (frame.id) {
+              const userId = frame.id;
+              setTranscript((prev) => reserveUserTurn(prev, userId));
+            }
+          } else if (frame.kind === 'agent_delta') {
+            const id = frame.id ?? streamingAgentTurnIdRef.current ?? nextTranscriptId();
+            streamingAgentTurnIdRef.current = id;
+            upsertTranscriptTurn(id, 'agent', frame.text, false, true);
+          } else if (frame.kind === 'agent_done') {
+            const id = frame.id ?? streamingAgentTurnIdRef.current ?? nextTranscriptId();
+            upsertTranscriptTurn(id, 'agent', frame.text, true, false);
+            streamingAgentTurnIdRef.current = null;
+          } else if (frame.kind === 'user_done') {
+            const userId = frame.id ?? nextTranscriptId();
+            setTranscript((prev) => resolveUserTurn(prev, userId, frame.text));
+          } else if (frame.kind === 'error') {
+            if (frame.fatal) {
+              handleTransportError(connection, frame.message);
+            } else {
+              // Recoverable provider notice: the socket stays open, so keep the call.
+              console.warn('Realtime provider error (non-fatal):', frame.code, frame.message);
+            }
           }
         };
 
@@ -480,7 +554,7 @@ export function useVoiceCall(
       handleTransportError(connection, 'Failed to open voice call');
     }
   }, [
-    agentName, conversationId, handleTransportError, playIncomingPcm16, releaseSession,
+    agentName, conversationId, handleTransportError, interruptPlayback, playIncomingPcm16, releaseSession,
     startMicCapture, startSession, upsertTranscriptTurn,
   ]);
 

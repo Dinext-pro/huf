@@ -1,4 +1,5 @@
 import type { Filter } from 'frappe-js-sdk/lib/db/types';
+import { isDecisionOnly } from '@/utils/modelModality';
 import { db, call } from '@/lib/frappe-sdk';
 import { doctype } from '@/data/doctypes';
 import type { AgentDoc, AgentKnowledgeRow } from '@/types/agent.types';
@@ -13,6 +14,7 @@ export type AgentConfigSection =
   | 'tools'
   | 'knowledge'
   | 'skills'
+  | 'decisions'
   | 'permissions'
   | 'voice'
   | 'embed'
@@ -187,7 +189,7 @@ export async function getAIModels(): Promise<AIModelItem[]> {
       provider?: string;
       modalities?: string;
     }>)
-      .filter((m) => m.provider && providerBrandMap.has(m.provider))
+      .filter((m) => m.provider && providerBrandMap.has(m.provider) && !isDecisionOnly(m.modalities))
       .map((m) => {
         const brand = providerBrandMap.get(m.provider!) || 'other';
         return {
@@ -303,7 +305,7 @@ export interface ChatAgentItem {
  * Return the set of existing AI Provider document names.
  * Used to filter out agents whose provider link is stale/deleted.
  */
-async function getValidProviderNames(): Promise<Set<string>> {
+async function getValidProviderNames(): Promise<Set<string> | null> {
   try {
     const providers = await db.getDocList(doctype['AI Provider'], {
       fields: ['name'],
@@ -313,7 +315,7 @@ async function getValidProviderNames(): Promise<Set<string>> {
   } catch (error) {
     // Fail-open: if the caller cannot read AI Provider, do not hide agents.
     console.error('Failed to load AI Provider names for agent filtering', error);
-    return new Set<string>();
+    return null;
   }
 }
 
@@ -402,7 +404,7 @@ export async function getChatAgents(): Promise<ChatAgentItem[]> {
     ]);
 
     const validAgents = (agents as ChatAgentItem[]).filter(
-      (agent) => agent.provider && validProviders.has(agent.provider)
+      (agent) => validProviders === null || (agent.provider && validProviders.has(agent.provider))
     );
 
     return validAgents;
@@ -650,7 +652,15 @@ export interface DocTypeMetaResponse {
  */
 export async function getDocTypeMeta(doctypeName: string): Promise<DocTypeMetaResponse> {
   try {
-    return (await db.getDoc('DocType', doctypeName)) as DocTypeMetaResponse;
+    const response = await call.get<{ docs?: DocTypeMetaResponse[] }>(
+      'frappe.desk.form.load.getdoctype',
+      { doctype: doctypeName },
+    );
+    const meta = response.docs?.[0];
+    if (!meta) {
+      throw new Error(`No metadata returned for DocType ${doctypeName}`);
+    }
+    return meta;
   } catch (error) {
     handleFrappeError(error, `Error fetching DocType meta for ${doctypeName}`);
   }
@@ -1031,7 +1041,7 @@ export async function getAgentModels(
 
     // Map agents to model format, dropping agents whose provider no longer exists
     const mappedModels: AgentModelItem[] = (agents as Array<Record<string, string>>)
-      .filter((agent) => agent.provider && validProviders.has(agent.provider))
+      .filter((agent) => validProviders === null || (agent.provider && validProviders.has(agent.provider)))
       .map((agent) => ({
         id: agent.name,
         name: agent.agent_name || agent.name,

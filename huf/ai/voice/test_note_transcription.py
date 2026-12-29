@@ -48,7 +48,7 @@ class TestNoteTranscription(unittest.TestCase):
 			("AI Model", "Recognition Model"): SimpleNamespace(
 				provider="Speech Provider", model_name="yandex-speechkit/general"
 			),
-			("AI Provider", "Speech Provider"): SimpleNamespace(
+			("AI Provider", "Speech Provider"): frappe._dict(
 				provider_name="Speech Provider",
 				api_base_url="https://stt.api.cloud.yandex.net",
 				get_password=lambda field: "speech-key",

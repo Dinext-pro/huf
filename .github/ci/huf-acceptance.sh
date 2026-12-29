@@ -175,12 +175,24 @@ done
 
 export DINEXT_AI_BENCH=$bench_dir
 export CYPRESS_baseUrl=$BASE_URL
+export CYPRESS_adminPassword=ci-admin
+failed=0
+
+run_cypress() {
+    local project=$1 spec=$2 report=$3 expected=$4
+    if ! npx --yes cypress@13.17.0 run --project "$project" --browser electron --headless \
+        --spec "$spec" --reporter junit --reporter-options "mochaFile=$report" \
+        --config "screenshotsFolder=$artifacts/screenshots"; then
+        failed=1
+    fi
+    if ! check_junit "$report" "$expected"; then
+        failed=1
+    fi
+}
+
+run_cypress "$source_dir" "$source_dir/cypress/integration/upgrade.js" \
+    "$artifacts/cypress-huf-upgrade.xml" 1
 app_root="$bench_dir/apps/dinext_huf_raven"
-report="$artifacts/cypress-raven-assistant.xml"
-cypress_status=0
-npx --yes cypress@13.17.0 run --project "$app_root" --browser electron --headless \
-    --spec "$app_root/cypress/integration/raven_assistant.js" --reporter junit \
-    --reporter-options "mochaFile=$report" \
-    --config "screenshotsFolder=$artifacts/screenshots" || cypress_status=$?
-check_junit "$report" 5
-exit "$cypress_status"
+run_cypress "$app_root" "$app_root/cypress/integration/raven_assistant.js" \
+    "$artifacts/cypress-raven-assistant.xml" 5
+exit "$failed"

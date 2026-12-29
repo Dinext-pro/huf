@@ -107,7 +107,7 @@ describe('the authenticated voice call embed', () => {
     });
 
     const socket = Socket.instances[0];
-    expect(socket.url).toMatch(/^ws:\/\/[^/]+\/voice\/test$/);
+    expect(socket.url).toBe(`ws://${window.location.host}/voice/test?frames=json`);
     await act(async () => {
       socket.open();
       socket.message({ type: 'response.audio_transcript.delta', delta: 'Hello' });

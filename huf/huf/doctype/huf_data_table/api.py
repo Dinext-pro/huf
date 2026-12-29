@@ -16,7 +16,9 @@ from huf.permissions import (
 from .permissions import sync_data_table_permissions
 from .validators import (
 	LAYOUT_FIELD_TYPES,
+	drop_removed_field_references,
 	get_search_fields,
+	normalize_fieldname,
 	resolve_autoname,
 	validate_and_prepare_fields,
 )
@@ -169,6 +171,8 @@ def create_data_table(
 		frappe.throw(f"Table '{table_name}' already exists")
 
 	validated_fields = validate_and_prepare_fields(fields)
+	# Keep the reference in step with the normalised fieldnames.
+	title_field = normalize_fieldname(title_field or "")
 
 	autoname = resolve_autoname(autoname_method, title_field)
 
@@ -248,9 +252,10 @@ def update_data_table(
 		if isinstance(fields, str):
 			fields = json.loads(fields)
 
-		validated_fields = validate_and_prepare_fields(fields)
+		validated_fields = validate_and_prepare_fields(fields, registry.doctype_name)
 
 		dt = frappe.get_doc("DocType", registry.doctype_name)
+		drop_removed_field_references(dt, registry, {f["fieldname"] for f in validated_fields})
 		dt.fields = []
 		for field_data in validated_fields:
 			dt.append("fields", field_data)
@@ -607,6 +612,20 @@ def _ensure_table_tool_type() -> str:
 	return _TABLE_TOOL_TYPE
 
 
+_NUMERIC_NOTE = ' Never substitute 0 or a guess when the user gave text; ask the user or report the problem instead.'
+_NUMERIC_HINTS = {
+	'Int': 'Whole number only.' + _NUMERIC_NOTE, 'Float': 'Number only.' + _NUMERIC_NOTE,
+	'Currency': 'Number only.' + _NUMERIC_NOTE, 'Percent': 'Number only.' + _NUMERIC_NOTE,
+}
+
+
+def _numeric_hint(field) -> str:
+	"""Field description, prefixed with a numeric-only hint so a model never sends text for a number."""
+	hint = _NUMERIC_HINTS.get(field.fieldtype)
+	desc = field.description or ''
+	return f'{hint} {desc}'.strip() if hint else desc
+
+
 def _table_field_params(doctype_name: str, types: str) -> list[dict]:
 	rows = []
 	for field in frappe.get_meta(doctype_name).fields:
@@ -617,7 +636,7 @@ def _table_field_params(doctype_name: str, types: str) -> list[dict]:
 			'fieldname': field.fieldname,
 			'type': _FIELD_TYPE_TO_PARAM_TYPE.get(field.fieldtype, 'string'),
 			'required': 1 if types == 'Create Document' and field.reqd else 0,
-			'description': field.description or '',
+			'description': _numeric_hint(field),
 			'options': field.options if field.fieldtype == 'Select' and field.options else '',
 		})
 	return rows

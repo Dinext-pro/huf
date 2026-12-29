@@ -5,7 +5,7 @@
  */
 
 import { db, call } from '@/lib/frappe-sdk';
-import { handleFrappeError } from '@/lib/frappe-error';
+import { handleFrappeError, isPermissionDenied } from '@/lib/frappe-error';
 import { fetchPaginatedCount } from './utilsApi';
 import { doctype } from '@/data/doctypes';
 
@@ -183,6 +183,19 @@ export async function getMCPServers(
 }
 
 /**
+ * Read an MCP server for display, or null when the user may not read it (a revoked or non-bindable managed row is a
+ * 403 by design). That refusal is expected, so it is neither logged nor surfaced; other failures still throw.
+ */
+export async function getReadableMCPServer(name: string): Promise<MCPServerDoc | null> {
+    try {
+        return (await db.getDoc(doctype['MCP Server'], name)) as MCPServerDoc;
+    } catch (error) {
+        if (isPermissionDenied(error)) return null;
+        handleFrappeError(error);
+    }
+}
+
+/**
  * Fetch a single MCP server by name
  */
 export async function getMCPServer(name: string): Promise<MCPServerDoc> {
@@ -295,13 +308,15 @@ export async function syncMCPTools(serverName: string): Promise<{
     success: boolean;
     tool_count?: number;
     tools?: string[];
+    /** Enabled tools an agent cannot run until "Requires Approval" is cleared. */
+    requires_approval?: string[];
     error?: string;
 }> {
     try {
         const response = await call.post('huf.ai.mcp_client.sync_mcp_server_tools', {
             server_name: serverName,
         });
-        return response.message as { success: boolean; tool_count?: number; tools?: string[]; error?: string };
+        return response.message as { success: boolean; tool_count?: number; tools?: string[]; requires_approval?: string[]; error?: string };
     } catch (error) {
         handleFrappeError(error);
         throw error;

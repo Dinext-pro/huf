@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "upstream": "tridz-dev/huf",
+  "selected_tag": "v1.0.0-beta.13",
+  "selected_commit": "f579de2d310fe98c945c16c6fa8d15686001621e",
+  "integration_branch": "dinext/main/develop",
+  "prior_dinext_commit": "ccfc3369c244dca474481ca671430656ee545494",
+  "prior_vendor_snapshot": "33a0176903038237a64a0cdd98f0680e2b6ea3d4",
+  "equivalent_upstream_baseline": "13bd83331ce22f10bc50a2cdab434ec9b724b6f7",
+  "customizations": "docs/dinext-source-upgrade.md",
+  "automatic_sync": false
+}

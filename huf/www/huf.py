@@ -102,8 +102,16 @@ def get_embed_frame_ancestors() -> list[str]:
 def _site_origin() -> str | None:
 	"""The origin the browser used for this request (TLS may end at a proxy)."""
 	request = frappe.local.request
-	forwarded = (request.headers.get("X-Forwarded-Proto") or "").split(",")[0].strip()
-	return _normalize_origin(f"{forwarded or request.scheme}://{request.host}", allow_http=True)
+	forwarded = (request.headers.get("X-Forwarded-Proto") or "").split(",")[0].strip().lower()
+	scheme = forwarded if forwarded in ("http", "https") else request.scheme
+	# A site configured with an https host_name is served over TLS even when the
+	# proxy does not forward the scheme.
+	# Only for the host_name's own host: the same bench opened as localhost:8120 stays http, or the frame would
+	# post to an https origin that its http parent can never be, and the host page would see no message at all.
+	host_name = str(frappe.conf.get("host_name") or "").strip().lower()
+	if scheme == "http" and host_name.startswith("https://") and host_name[len("https://"):].rstrip("/") == str(request.host).lower():
+		scheme = "https"
+	return _normalize_origin(f"{scheme}://{request.host}", allow_http=True)
 
 
 def _embed_path_segments() -> list[str] | None:
@@ -166,12 +174,42 @@ class HufNotPermitted(EmbedNotPermitted):
 		self.message = _("You do not have access to this page.")
 
 
-def _check_huf_access() -> None:
-	"""Guests keep today's behaviour (the app shows its login screen). App-only users get a 403 and no boot."""
-	from huf.ai.flow.app_scope.api_guards import is_app_only
+CHAT_MOUNT_PATH = "/huf/ui/chat"
 
-	if frappe.session.user != "Guest" and is_app_only():
+
+def _is_chat_mount(path: str) -> bool:
+	"""``/huf/ui/chat`` and anything below it (case and repeated slashes are ignored, as for embed)."""
+	segments = [part.lower() for part in path.strip("/ ").split("/") if part]
+	return segments[:3] == ["huf", "ui", "chat"]
+
+
+def _check_huf_access() -> None:
+	"""Guests keep today's behaviour (the app shows its login screen). App-only users without a native Huf role get a 403 and no boot.
+
+	Exception (T-306): a user holding ``chat.use`` but not ``flows.use`` (a chat-only role) gets the chat-only
+	mount ``/huf/ui/chat``. Any other ``/huf`` page sends them there, which is what the client's
+	ChatOnlyRedirectGuard does once the shell has loaded. Nothing else is opened up: the APIs behind the
+	other pages keep their own guards.
+	"""
+	from huf.ai.flow.app_scope.access import NATIVE_ROLES
+	from huf.ai.flow.app_scope.api_guards import is_app_only
+	from huf.permissions import has_capability
+
+	user = frappe.session.user
+	if user == "Guest" or not is_app_only():
+		return
+	# A holder of a native Huf role (a Huf Viewer has no flows.use) gets the shell: the app
+	# shows its own no-access screen with a way back instead of a bare 403.
+	# The Frappe role "Huf Admin" alone counts as a Huf role too (it resolves to Huf Manager capabilities).
+	if (NATIVE_ROLES | {"Huf Admin"}) & set(frappe.get_roles(user)):
+		return
+	if not has_capability(user, "chat.use"):
 		raise HufNotPermitted()
+	request = getattr(frappe.local, "request", None)
+	if request is not None and _is_chat_mount(request.path):
+		return
+	frappe.local.flags.redirect_location = CHAT_MOUNT_PATH
+	raise frappe.Redirect
 
 
 def _embed_boot(segments: list[str]) -> dict:

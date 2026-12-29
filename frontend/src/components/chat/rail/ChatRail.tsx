@@ -1,11 +1,12 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { useLocation, useNavigate, useParams, useSearchParams } from 'react-router-dom';
+import { useLocation, useNavigate, useParams } from 'react-router-dom';
 import { cn } from '@/lib/utils';
 import { getConversation, hostFromConversation, type ChatListItem } from '@/services/chatApi';
 import { getAgent } from '@/services/agentApi';
 import { getProject, getPinnedConversations } from '@/services/projectApi';
 import { ChatRailToolbar } from './ChatRailToolbar';
 import { ChatRailNav } from './ChatRailNav';
+import { ChatRailFilter } from './ChatRailFilter';
 import { ChatRailHistory } from './ChatRailHistory';
 import { ChatRailFooter } from './ChatRailFooter';
 import { ForkConversationDialog } from '../ForkConversationDialog';
@@ -14,7 +15,6 @@ import {
   type ConversationTitleUpdatedDetail,
   useConversationTitleSwitchFallback,
 } from '../useConversationTitleFallback';
-import { DEFAULT_COLD_START_AGENT } from '../useChatAgentIdentity';
 import type { ChatRailScope } from './chatRailScope';
 
 export interface ChatRailProps {
@@ -30,13 +30,11 @@ const PROJECT_ROUTE_PATTERN = /^\/chat\/projects\/([^/]+)$/;
 export function ChatRail({ onToggleRail, className }: ChatRailProps) {
   const navigate = useNavigate();
   const location = useLocation();
-  const [searchParams] = useSearchParams();
   const { chatId: routeChatId } = useParams<{ chatId?: string }>();
   const selectedChatId = routeChatId && routeChatId !== 'new' ? routeChatId : null;
 
   const [animatingConversationId, setAnimatingConversationId] = useState<string | null>(null);
   const [selectedConversationTitle, setSelectedConversationTitle] = useState<string | null>(null);
-  const [selectedConversationAgent, setSelectedConversationAgent] = useState<string | null>(null);
   const [selectedConversationProject, setSelectedConversationProject] = useState<string | null>(null);
   const [selectedAutonamingEnabled, setSelectedAutonamingEnabled] = useState(false);
 
@@ -45,6 +43,17 @@ export function ChatRail({ onToggleRail, className }: ChatRailProps) {
   const [forkDialogConversationId, setForkDialogConversationId] = useState<string | null>(null);
   const [forkDialogTitle, setForkDialogTitle] = useState<string>('');
   const [forkDialogAgentName, setForkDialogAgentName] = useState<string>('');
+
+  // Rail filter: debounced title search + agent filter (server-side, via useChatList).
+  const [search, setSearch] = useState('');
+  const [agentFilter, setAgentFilter] = useState('');
+  const [knownAgents, setKnownAgents] = useState<string[]>([]);
+  const handleAgentsSeen = useCallback((seen: string[]) => {
+    setKnownAgents((prev) => {
+      const next = Array.from(new Set([...prev, ...seen])).sort((a, b) => a.localeCompare(b));
+      return next.length === prev.length ? prev : next;
+    });
+  }, []);
 
   // Ref map to store refs for each conversation title
   const titleRefs = useRef<Map<string, ConversationTitleRef>>(new Map());
@@ -84,7 +93,6 @@ export function ChatRail({ onToggleRail, className }: ChatRailProps) {
   useEffect(() => {
     if (!selectedChatId) {
       setSelectedConversationTitle(null);
-      setSelectedConversationAgent(null);
       setSelectedConversationProject(null);
       setSelectedAutonamingEnabled(false);
       return;
@@ -99,7 +107,6 @@ export function ChatRail({ onToggleRail, className }: ChatRailProps) {
         if (cancelled || !conversationDoc) return;
 
         setSelectedConversationTitle(conversationDoc.title ?? null);
-        setSelectedConversationAgent(conversationDoc.agent ?? null);
         setSelectedConversationProject(conversationDoc.project ?? null);
 
         if (conversationDoc.agent) {
@@ -143,13 +150,23 @@ export function ChatRail({ onToggleRail, className }: ChatRailProps) {
     const projectId = effectiveProjectId;
 
     async function loadProjectScope() {
-      const project = await getProject(projectId);
-      if (cancelled) return;
-      setScope(
-        project
-          ? { kind: 'project', projectId: project.name, projectName: project.project_name }
-          : { kind: 'global' }
-      );
+      try {
+        const project = await getProject(projectId);
+        if (cancelled) return;
+        setScope(
+          project
+            ? {
+                kind: 'project',
+                projectId: project.name,
+                projectName: project.project_name,
+                archived: project.status === 'Archived',
+              }
+            : { kind: 'global' }
+        );
+      } catch {
+        // Unknown or unreadable project: keep the rail usable in global scope.
+        if (!cancelled) setScope({ kind: 'global' });
+      }
     }
 
     void loadProjectScope();
@@ -160,9 +177,6 @@ export function ChatRail({ onToggleRail, className }: ChatRailProps) {
   }, [effectiveProjectId]);
 
   const scopeProjectId = scope.kind === 'project' ? scope.projectId : undefined;
-  const activeAgent = selectedChatId
-    ? selectedConversationAgent ?? undefined
-    : searchParams.get('agent') ?? DEFAULT_COLD_START_AGENT;
 
   // Pinned conversations for the current scope - unfiltered globally, or
   // scoped to the active project's pins when the rail is project-scoped.
@@ -177,11 +191,41 @@ export function ChatRail({ onToggleRail, className }: ChatRailProps) {
     setPinVersion((version) => version + 1);
   }, []);
 
+  // Archive / trash / delete removes the row from Recents (handled by the
+  // history list) and may remove a pin; if the open chat left the list, go to
+  // a fresh chat rather than leaving the user on a hidden conversation.
+  const handleStatusChange = useCallback(
+    (conversationId: string, status: string) => {
+      setPinVersion((version) => version + 1);
+      if (conversationId === selectedChatId && status !== 'Active') {
+        navigate('/chat/new');
+      }
+    },
+    [selectedChatId, navigate]
+  );
+
+  // The header menu and the trashed/archived banner change status outside the
+  // rail's own menus; treat those like a row-menu status change.
+  useEffect(() => {
+    const onStatus = (event: Event) => {
+      const detail = (event as CustomEvent<{ conversationId: string; status: string }>).detail;
+      if (detail) handleStatusChange(detail.conversationId, detail.status);
+    };
+    window.addEventListener('huf:conversation-status-changed', onStatus);
+    return () => window.removeEventListener('huf:conversation-status-changed', onStatus);
+  }, [handleStatusChange]);
+
   useEffect(() => {
     let cancelled = false;
 
     async function loadPinnedChats() {
-      const pins = await getPinnedConversations(scopeProjectId);
+      let pins: Awaited<ReturnType<typeof getPinnedConversations>>;
+      try {
+        pins = await getPinnedConversations(scopeProjectId);
+      } catch {
+        if (!cancelled) setPinnedChats([]);
+        return;
+      }
       if (cancelled) return;
       setPinnedChats(
         pins.map((pin) => ({
@@ -222,6 +266,11 @@ export function ChatRail({ onToggleRail, className }: ChatRailProps) {
       setSelectedConversationTitle(title);
     }
 
+    // Keep a pinned row's label in step with the rename as well.
+    setPinnedChats((prev) =>
+      prev.map((chat) => (chat.id === conversationId ? { ...chat, title } : chat))
+    );
+
     try {
       const conversationDoc = await getConversation(conversationId);
       if (!conversationDoc) return;
@@ -229,6 +278,7 @@ export function ChatRail({ onToggleRail, className }: ChatRailProps) {
       const conversationItem: ChatListItem = {
         id: conversationId,
         title,
+        project: conversationDoc.project ?? undefined,
         agent: conversationDoc.agent || '',
         timestamp: conversationDoc.last_activity || conversationDoc.modified,
         host: hostFromConversation(conversationDoc),
@@ -308,20 +358,29 @@ export function ChatRail({ onToggleRail, className }: ChatRailProps) {
 
   return (
     <>
-      <aside className={cn('flex h-full w-chat-rail flex-none flex-col border-r border-line bg-paper', className)}>
-        <ChatRailToolbar onToggleRail={onToggleRail} />
+      <aside aria-label="Conversation history" className={cn('flex h-full flex-none flex-col border-r border-line bg-paper', className ?? 'w-chat-rail')}>
+        <ChatRailToolbar onToggleRail={onToggleRail} scope={scope} />
         <ChatRailNav scope={scope} />
+        <ChatRailFilter
+          onSearchChange={setSearch}
+          agent={agentFilter}
+          agents={agentFilter && !knownAgents.includes(agentFilter) ? [...knownAgents, agentFilter] : knownAgents}
+          onAgentChange={setAgentFilter}
+        />
         <ChatRailHistory
           selectedChatId={selectedChatId}
           pinnedChats={pinnedChats}
           project={scopeProjectId}
-          agent={activeAgent}
+          search={search || undefined}
+          agent={agentFilter || undefined}
+          onAgentsSeen={handleAgentsSeen}
           onRename={handleRename}
           onFork={handleFork}
           titleRefs={titleRefs}
           animatingConversationId={animatingConversationId}
           onAddItemReady={handleAddItemReady}
           onPinChange={handlePinChange}
+          onStatusChange={handleStatusChange}
         />
         <ChatRailFooter />
       </aside>
